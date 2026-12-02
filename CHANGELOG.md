@@ -4,6 +4,10 @@ Goal Lite follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Th
 
 ## [Unreleased]
 
+### Security
+
+- Override vulnerable OpenCode SDK dependencies with `cross-spawn` 7.1.0, `glob` 14.0.7, `minimatch` 11.0.10, and `tar` 8.0.5. This addresses the Windows command-injection, pattern-matching, and archive-handling advisories behind the 20 findings recorded for 0.1.2. The SDK remains pinned to 2.3.0. These are version overrides, not an SDK compatibility patch: tar 8 is incompatible with the SDK's internal `pacote` installer, which Goal Lite does not call. Users of that installer must manage its compatibility separately.
+
 ## [0.1.2] - 2026-12-02
 
 ### Added

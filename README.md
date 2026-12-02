@@ -39,6 +39,23 @@ Release validation passed the isolated integration test on OpenCode 2.4.1. Unit 
 
 Compatibility with later OpenCode 2.x releases is not automatic. After a host upgrade, run the isolated integration test described in [Develop and limits](#develop-and-limits). Goal Lite has no OpenCode V1 entrypoint.
 
+### Dependency overrides
+
+The root `package.json` overrides four vulnerable transitive dependencies instead of accepting the SDK's pinned versions:
+
+| Package       | Override  |
+| ------------- | --------- |
+| `cross-spawn` | `7.1.0`   |
+| `glob`        | `14.0.7`  |
+| `minimatch`   | `11.0.10` |
+| `tar`         | `8.0.5`   |
+
+These overrides apply to the npm installation in this checkout. They do not change dependencies bundled into the OpenCode executable. npm ignores a dependency's overrides when another project installs that dependency; this is one reason the supported installation uses a source checkout.
+
+These are version overrides, not an SDK compatibility patch. In particular, tar 8 replaces the streaming extraction API used by the SDK's internal `pacote` installer. Goal Lite does not call that installer. Users who call it must manage its compatibility separately; the overrides do not make it tar-8-compatible. No dependency is vendored or bundled by this change.
+
+Review these pins when updating the SDK. Remove them only when the dependency tree resolves patched versions without them. Use `npm audit` to check current advisories.
+
 ## What it does
 
 - **Start a goal:** `/goal <desired outcome>` helps the agent record an objective, observable success criteria, constraints, and tasks. The agent begins the first actionable task in the same turn.
