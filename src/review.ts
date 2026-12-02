@@ -1,4 +1,4 @@
-/** A deliberately narrow contract for the *reviewer's* completed tool output. */
+/** A deliberately narrow contract for the reviewer's completed output. */
 export interface ReviewReport {
   verdict: "pass" | "blocked"
   findings: Array<{ id: string; summary: string; severity: string; status: "open" | "resolved" }>
@@ -7,10 +7,12 @@ export interface ReviewReport {
 export function parseReviewReport(content: unknown): ReviewReport {
   const text = typeof content === "string" ? content : Array.isArray(content)
     ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : ""
-  const matches = [...text.matchAll(/^GOAL_LITE_REVIEW_JSON: (\{[^\n]+\})$/gm)]
-  if (matches.length !== 1) throw new Error("Reviewer must provide exactly one GOAL_LITE_REVIEW_JSON line")
+  const lines = text.trimEnd().split(/\r?\n/)
+  const reports = lines.filter((line) => line.startsWith("GOAL_LITE_REVIEW_JSON:"))
+  const match = reports.length === 1 && reports[0] === lines.at(-1) && /^GOAL_LITE_REVIEW_JSON: (\{.*\})$/.exec(reports[0]!)
+  if (!match) throw new Error("Reviewer must provide one final GOAL_LITE_REVIEW_JSON line")
   let value: unknown
-  try { value = JSON.parse(matches[0]?.[1] ?? "") } catch { throw new Error("Reviewer report is not valid JSON") }
+  try { value = JSON.parse(match[1] ?? "") } catch { throw new Error("Reviewer report is not valid JSON") }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid reviewer report")
   const report = value as Record<string, unknown>
   if (!(["pass", "blocked"].includes(report.verdict as string)) || !Array.isArray(report.findings) || report.findings.length > 100) throw new Error("Invalid reviewer verdict or findings")

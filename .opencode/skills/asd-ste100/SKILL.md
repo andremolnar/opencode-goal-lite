@@ -65,6 +65,25 @@ Do not rewrite or normalize exact text that must remain exact. This includes:
 10. State uncertainty directly. Use calibrated wording such as `known`,
     `reported`, `likely`, or `unknown` only when it matches the evidence.
 
+## Reader-first style check
+
+After the fidelity check, read the draft as its intended reader. Keep each
+sentence that adds a fact, necessary condition, useful explanation, or requested
+reaction. Remove repeated points, generic praise, ceremonial openings, and
+closers that only announce the point's importance. State a conclusion directly
+instead of staging it with a rhetorical question or a contrast against a claim
+no one made. Use a negative contrast when it corrects a real misunderstanding;
+keep both sides of a comparison when each adds information.
+
+Use the format the task needs: prose for an explanation, lists for steps or
+parallel items, headings for navigation. Do not add bold labels, emojis, or a
+three-part list merely for effect. Prefer concrete, supported detail over
+evaluative adjectives, intensifiers, abstract nouns, and decorative metaphor.
+Keep useful analogies and the author's deliberate voice. Punctuation, including
+em dashes, is a tool, not an authorship test; follow the writer's or house style
+instead of banning a mark. Do not invent examples, incidents, figures, quotes,
+or claims about the reader to make prose sound specific.
+
 ## Procedure
 
 1. Identify the audience and whether the text is procedural, descriptive, or a
@@ -79,6 +98,7 @@ Do not rewrite or normalize exact text that must remain exact. This includes:
    - Does each important concept use one stable name?
    - Are facts, assumptions, and recommendations distinct?
    - Did exact strings remain unchanged?
+   - Does each rhetorical turn or section add information rather than repeat it?
 
 ## Output
 

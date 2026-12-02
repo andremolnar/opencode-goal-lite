@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { assess, changeGoal, completeGoal, createGoal, reopenGoal, recordReview } from "../src/core.ts"
+import { assess, beginReview, changeGoal, completeGoal, createGoal, reopenGoal, recordReview } from "../src/core.ts"
 
 function fresh() {
   return createGoal({
@@ -16,7 +16,7 @@ const change = (state, action) => changeGoal(state, state.revision, action, stat
 test("records criteria and constraints without treating an agent's evidence as certified truth", () => {
   const start = fresh()
   assert.deepEqual(assess(start), {
-    readyForCompletion: false, missingCriteria: ["c1", "c2"], openRequiredTasks: [], unreviewedConstraints: ["guard"],
+    completionState: "preparing", readyForCompletion: false, missingCriteria: ["c1", "c2"], openRequiredTasks: [], unreviewedConstraints: ["guard"],
   })
   const first = change(start, { type: "criterion.record", id: "c1", evidence: evidence("Observed after compaction") })
   const ready = change(first, { type: "criterion.record", id: "c2", evidence: evidence("Missing items are listed") })
@@ -85,12 +85,27 @@ test("paused work is not ready and requires explicit resume", () => {
   assert.throws(() => change(active, { type: "goal.resume" }), /not paused/)
 })
 
+test("a new review invalidates a pass without inventing a completion receipt or discarding blockers", () => {
+  const initial = fresh()
+  const pending = beginReview(initial, "reviewer", 200)
+  assert.equal(pending.revision, initial.revision + 1)
+  assert.equal(pending.review, undefined)
+  const blocked = recordReview(pending, pending.revision, "reviewer", "call-1", "blocked", [{ id: "defect", summary: "Open defect", severity: "P1", status: "open" }], 201)
+  const retry = beginReview(blocked, "reviewer", 202)
+  assert.deepEqual(retry.review.blockers, blocked.review.blockers)
+  const passed = recordReview(retry, retry.revision, "reviewer", "call-2", "pass", [{ id: "defect", summary: "Rechecked", severity: "P1", status: "resolved" }], 203)
+  assert.equal(beginReview(passed, "reviewer", 204).review.verdict, "blocked")
+  assert.equal(passed.review.verdict, "pass")
+  const paused = change(initial, { type: "goal.pause" })
+  assert.equal(beginReview(paused, "reviewer", 300), paused)
+})
+
 test("reopening a completed goal preserves its attestation but requires new evidence and a fresh reviewer pass", () => {
   let state = change(fresh(), { type: "task.add", id: "build", text: "Deliver plugin" })
   state = change(state, { type: "task.status", id: "build", status: "done" })
   for (const criterion of state.criteria) state = change(state, { type: "criterion.record", id: criterion.id, evidence: evidence("First pass") })
   state = change(state, { type: "constraint.review", id: "guard", note: "Checked the first pass" })
-  state = recordReview(state, "quality-reviewer", "call-1", "pass", [], 250)
+  state = recordReview(state, state.revision, "quality-reviewer", "call-1", "pass", [], 250)
   const completed = completeGoal(state, state.revision, { actor: "agent", summary: "First attempt" }, 300, "quality-reviewer")
   assert.throws(() => reopenGoal(completed, completed.revision - 1, "Missing behavior", 301), /Goal changed/)
   assert.throws(() => reopenGoal(completed, completed.revision, "  ", 301), /reopening reason/)
@@ -112,7 +127,7 @@ test("reopening a completed goal preserves its attestation but requires new evid
   for (const criterion of reopened.criteria) state = change(state, { type: "criterion.record", id: criterion.id, evidence: evidence("Rechecked") })
   state = change(state, { type: "constraint.review", id: "guard", note: "Rechecked" })
   assert.equal(assess(state, "quality-reviewer").readyForCompletion, false)
-  state = recordReview(state, "quality-reviewer", "call-2", "pass", [], 400)
+  state = recordReview(state, state.revision, "quality-reviewer", "call-2", "pass", [], 400)
   const second = completeGoal(state, state.revision, { actor: "agent", summary: "Missing path fixed" }, 401, "quality-reviewer")
   assert.equal(second.completionHistory.length, 1)
   assert.equal(second.completion.summary, "Missing path fixed")

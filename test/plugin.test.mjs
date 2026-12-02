@@ -36,6 +36,13 @@ function host(saved = new Map(), implementation = plugin) {
         return { dispose: async () => hooks.delete(name) }
       },
     },
+    event: {
+      subscribe({ signal }) {
+        return (async function* () {
+          await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
+        })()
+      },
+    },
   }
   return {
     saved, counters, tools, hooks,
@@ -49,7 +56,7 @@ function host(saved = new Map(), implementation = plugin) {
       return system
     },
     async reviewer(report, sessionID = "ses-v2", agent = "quality-reviewer", status = "completed", during) {
-      const call = { tool: "subagent", sessionID, id: `call-${Date.now()}`, input: { agent } }
+      const call = { tool: "subagent", sessionID, id: `call-${crypto.randomUUID()}`, input: { agent } }
       await hooks.get("execute.before")?.(call)
       await during?.()
       await hooks.get("execute.after")({ ...call, status, result: { content: report } })
@@ -101,6 +108,10 @@ test("unknown reviewer, failed call, and malformed or forged goal evidence canno
   assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "blocked")
   await runtime.reviewer("Reviewer found no problems, but did not supply a machine-readable report")
   assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "blocked")
+  await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}\nNot the final line')
+  assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "blocked")
+  await runtime.reviewer('GOAL_LITE_REVIEW_JSON: incomplete\nGOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}')
+  assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "blocked")
   await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[{"id":"critical","summary":"Still open","severity":"high","status":"open"}]}')
   assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "blocked")
   await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[{"id":"critical","summary":"Rechecked","severity":"high","status":"resolved"}]}')
@@ -119,7 +130,7 @@ test("a reviewer pass before work or across an in-flight goal update cannot comp
   const pass = 'GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}'
   await runtime.reviewer(pass)
   assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "pass")
-  const updated = await runtime.call("update", { expectedRevision: created.goal.revision + 1, change: { type: "criterion.record", id: "works", evidence: { kind: "file", reference: "test", summary: "passed" } } })
+  const updated = await runtime.call("update", { expectedRevision: (await runtime.call("status", {})).goal.revision, change: { type: "criterion.record", id: "works", evidence: { kind: "file", reference: "test", summary: "passed" } } })
   assert.equal(updated.assessment.reviewGate.verdict, "blocked")
   await assert.rejects(runtime.call("finish", { expectedRevision: updated.goal.revision, summary: "Too soon", prHandoff: "pending" }), /not ready/)
   await runtime.reviewer(pass, "ses-v2", "quality-reviewer", "completed", async () => {
