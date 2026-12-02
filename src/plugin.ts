@@ -2,10 +2,10 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import type { GoalState } from "./core.js"
-import { assess, changeGoal, completeGoal, createGoal, recordReview, reopenGoal } from "./core.js"
+import { assess, changeGoal, completeGoal, createGoal, reopenGoal } from "./core.js"
 import { decodeChange, decodeReopen, decodeStart } from "./codec.js"
 import { GoalStore } from "./store.js"
-import { parseReviewReport } from "./review.js"
+import { installReviewer } from "./reviewer.js"
 
 const object = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false }) as const
 const text = { type: "string" } as const
@@ -14,12 +14,12 @@ const item = object({ id: idText, text }, ["id", "text"])
 const task = object({ id: idText, text, required: { type: "boolean" } }, ["id", "text"])
 
 /** No stored user prose in a system instruction. This is only a pointer to lower-trust tool data. */
-export function contextReminder(goal: GoalState): string {
+export function contextReminder(goal: GoalState, reviewer?: string): string {
   const snapshot = <T extends { id: string }>(items: T[], value: (item: T) => unknown) => ({
     count: items.length, first: items.slice(0, 8).map(value),
   })
   const summary = {
-    goalID: goal.id, revision: goal.revision, status: goal.status,
+    goalID: goal.id, revision: goal.revision, status: goal.status, completionState: assess(goal, reviewer).completionState,
     criteria: snapshot(goal.criteria, (item) => [item.id, Boolean(item.evidence)]),
     constraints: snapshot(goal.constraints, (item) => [item.id, Boolean(item.review)]),
     tasks: snapshot(goal.tasks, (item) => [item.id, item.status, item.required]),
@@ -58,7 +58,7 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}
       })
 
       editor.add({
-        name: "status", description: "Read the persisted goal and deterministic readiness report; does not run tests or modify state.",
+        name: "status", description: "Read the goal and completion state. When ready, finish without more bookkeeping. When awaiting-review, wait for the host result. Does not run tests or modify state.",
         input: object({}, []), options: { namespace: "goal", codemode: true },
         async execute(_input, context) {
           const goal = await store.get(context.sessionID)
@@ -67,14 +67,23 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}
       })
 
       editor.add({
-        name: "update", description: "Apply one revision-checked change. Changes: objective.set; criterion.add/edit/remove/record/clear; constraint.add/edit/remove/review; task.add/edit/status/order/remove; policy.set (relative ADR/review paths); goal.pause/resume. Evidence and policy references are agent claims, not independently certified.",
-        input: object({ expectedRevision: { type: "integer", minimum: 0 }, change: { type: "object", additionalProperties: true } }, ["expectedRevision", "change"]),
+        name: "update", description: "Apply one revision-checked change. Changes: objective.set; criterion.add/edit/remove/record/clear; constraint.add/edit/remove/review; task.add/edit/status/order/remove; policy.set (relative ADR/review paths); goal.pause/resume. Finish bookkeeping before final review. Set allowReviewInvalidation to true only to correct prepared bookkeeping and require a fresh review.",
+        input: object({ expectedRevision: { type: "integer", minimum: 0 }, change: { type: "object", additionalProperties: true }, allowReviewInvalidation: { type: "boolean" } }, ["expectedRevision", "change"]),
         options: { namespace: "goal", codemode: true },
         async execute(input, context) {
-          const args = input as { expectedRevision: number; change: unknown }
+          const args = input as { expectedRevision: number; change: unknown; allowReviewInvalidation?: boolean }
           const goal = await store.update(context.sessionID, (current) => {
             if (!current) throw new Error("No goal for this session")
-            return changeGoal(current, args.expectedRevision, decodeChange(args.change, Date.now()), Date.now())
+            const now = Date.now()
+            const change = decodeChange(args.change, now)
+            const next = changeGoal(current, args.expectedRevision, change, now)
+            if (reviewer && args.allowReviewInvalidation !== true && ["criterion.record", "constraint.review", "task.status"].includes(change.type)) {
+              const { completionState } = assess(current, reviewer)
+              if (completionState === "ready" || (completionState === "awaiting-review" && current.awaitingReview?.revision === current.revision)) {
+                throw new Error("Final review protects the recorded bookkeeping; leave it unchanged. To make a necessary correction and require a fresh review, set allowReviewInvalidation to true.")
+              }
+            }
+            return next
           })
           return { content: JSON.stringify({ goal, assessment: assess(goal, reviewer) }) }
         },
@@ -112,45 +121,19 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}
       })
     })
 
-    let reviewHook: { dispose(): Promise<void> } | undefined
-    let reviewStartHook: { dispose(): Promise<void> } | undefined
-    const reviewStarts = new Map<string, number>()
+    let reviews: Awaited<ReturnType<typeof installReviewer>> | undefined
     try {
-      reviewStartHook = reviewer ? await ctx.tool.hook("execute.before", async (event) => {
-        if (event.tool !== "subagent" || !event.input || typeof event.input !== "object" || (event.input as { agent?: string }).agent !== reviewer) return
-        const goal = await store.get(event.sessionID)
-        if (goal?.status === "active") reviewStarts.set(`${event.sessionID}:${event.id}`, goal.revision)
-      }) : undefined
-      // This receipt comes from OpenCode's completed tool event, not an agent-writable goal update.
-      reviewHook = reviewer ? await ctx.tool.hook("execute.after", async (event) => {
-        if (event.tool !== "subagent" || !event.input || typeof event.input !== "object" || (event.input as { agent?: string }).agent !== reviewer) return
-        const key = `${event.sessionID}:${event.id}`
-        const startRevision = reviewStarts.get(key)
-        reviewStarts.delete(key)
-        let verdict: "pass" | "blocked" = "blocked"
-        let findings: ReturnType<typeof parseReviewReport>["findings"] = []
-        if (event.status === "completed") {
-          try { ({ verdict, findings } = parseReviewReport(event.result.content)) } catch { /* Invalid or missing report fails closed. */ }
-        }
-        const active = await store.get(event.sessionID)
-        if (!active || active.status !== "active") return
-        await store.update(event.sessionID, (current) => {
-          if (!current) throw new Error("Goal disappeared while saving review")
-          // Fail closed if the review started before this goal or work changed during it.
-          const fresh = startRevision === current.revision
-          return recordReview(current, reviewer, event.id, fresh ? verdict : "blocked", fresh ? findings : findings.filter((item) => item.status === "open"), Date.now())
-        })
-      }) : undefined
+      if (reviewer) reviews = await installReviewer(ctx, store, reviewer)
       const reminder = await ctx.session.hook("context", async (event) => {
+        await reviews?.reconcile(event.sessionID)
         const goal = await store.get(event.sessionID)
         if (!goal || goal.status === "complete") return
-        const note = contextReminder(goal)
+        const note = contextReminder(goal, reviewer)
         if (!event.system.some((part) => part.type === "text" && part.text === note)) event.system.push({ type: "text", text: note })
       })
-      return async () => { await reminder.dispose(); await reviewHook?.dispose(); await reviewStartHook?.dispose(); reviewStarts.clear(); await tools.dispose() }
+      return async () => { await reminder.dispose(); await reviews?.dispose(); await tools.dispose() }
     } catch (error) {
-      await reviewHook?.dispose()
-      await reviewStartHook?.dispose()
+      await reviews?.dispose()
       await tools.dispose()
       throw error
     }

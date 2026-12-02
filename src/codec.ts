@@ -118,7 +118,10 @@ function decodeReview(value: unknown): ReviewReceipt {
     return { id: item.id, summary: string(item.summary, "Review blocker", 500) }
   })
   if (typeof review.reviewer !== "string" || !idPattern.test(review.reviewer) || typeof review.callID !== "string" || !review.callID.trim() || review.callID.length > 256 || !["pass", "blocked"].includes(review.verdict as string) || (review.verdict === "pass" && blockers.length)) throw new Error("Invalid stored review")
-  return { reviewer: review.reviewer, callID: review.callID, verdict: review.verdict as ReviewReceipt["verdict"], blockers, at: time(review.at) }
+  const stale = review.stale === undefined ? undefined : object(review.stale, "Stale review")
+  const revisions = stale && { expectedRevision: time(stale.expectedRevision), actualRevision: time(stale.actualRevision) }
+  if (revisions && (review.verdict !== "blocked" || revisions.actualRevision <= revisions.expectedRevision)) throw new Error("Invalid stale review")
+  return { reviewer: review.reviewer, callID: review.callID, verdict: review.verdict as ReviewReceipt["verdict"], blockers, at: time(review.at), ...(revisions ? { stale: revisions } : {}) }
 }
 
 /** Reject corrupt, future-version, or overlarge persisted data instead of silently resetting a goal. */
@@ -155,12 +158,22 @@ export function decodeState(value: unknown, sessionID: string): GoalState {
     ...(entry.review === undefined ? {} : { review: decodeReview(entry.review) }),
   }))
   if ((state.status === "complete") !== Boolean(completion)) throw new Error("Completion/status mismatch")
+  const revision = time(state.revision)
+  const pending = state.awaitingReview === undefined ? undefined : object(state.awaitingReview, "Awaiting review")
+  let awaitingReview: GoalState["awaitingReview"]
+  if (pending) {
+    const checkpoint = time(pending.revision)
+    const problem = pending.problem
+    if (typeof pending.reviewer !== "string" || !idPattern.test(pending.reviewer) || checkpoint > revision || state.status !== "active" || review?.verdict === "pass" || (problem !== undefined && problem !== "missing-invocation-boundary" && problem !== "misordered-invocation-marker")) throw new Error("Invalid awaiting review state")
+    awaitingReview = { reviewer: pending.reviewer, revision: checkpoint, ...(problem ? { problem } : {}) }
+  }
   return {
     schemaVersion: 1, id: id(state.id), sessionID, objective: initial.objective,
-    status: state.status as GoalState["status"], revision: time(state.revision), updatedAt: time(state.updatedAt),
+    status: state.status as GoalState["status"], revision, updatedAt: time(state.updatedAt),
     criteria, constraints, tasks, removedTasks,
     ...(policy ? { policy: { adrs: references(policy.adrs, "ADR references"), review: references(policy.review, "Review references") } } : {}),
     ...(review ? { review } : {}),
+    ...(awaitingReview ? { awaitingReview } : {}),
     ...(completion ? { completion } : {}),
     ...(completionHistory ? { completionHistory } : {}),
   }

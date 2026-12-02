@@ -28,7 +28,10 @@ export interface Task {
   reason?: string
 }
 
-export type ReviewReceipt = { reviewer: string; callID: string; verdict: "pass" | "blocked"; blockers: Array<{ id: string; summary: string }>; at: number }
+type StaleReview = { expectedRevision: number; actualRevision: number }
+export type ReviewTrackingProblem = "missing-invocation-boundary" | "misordered-invocation-marker"
+type ReviewTracking = { reviewer: string; revision: number; problem?: ReviewTrackingProblem }
+export type ReviewReceipt = { reviewer: string; callID: string; verdict: "pass" | "blocked"; blockers: Array<{ id: string; summary: string }>; at: number; stale?: StaleReview }
 export type Completion = { actor: "agent" | "user"; summary: string; at: number }
 
 export interface GoalState {
@@ -47,6 +50,8 @@ export interface GoalState {
   policy?: { adrs: string[]; review: string[] }
   /** Captured from a completed reviewer tool call, never from goal.update input. */
   review?: ReviewReceipt
+  /** Most recent host-observed invocation awaiting a receipt. Not proof the child is still running. */
+  awaitingReview?: ReviewTracking
   completion?: Completion
   /** Previous completion attestations retained when this session's goal is explicitly reopened. */
   completionHistory?: Array<{ completion: Completion; reason: string; reopenedAt: number; review?: ReviewReceipt }>
@@ -121,23 +126,42 @@ export function createGoal(input: {
 
 /** Records coverage; never calls the recorded command or certifies the truth of a summary. */
 export function assess(goal: GoalState, requiredReviewer?: string): {
+  completionState: "complete" | "paused" | "preparing" | "awaiting-review" | "needs-review" | "ready"
   readyForCompletion: boolean
   missingCriteria: string[]
   openRequiredTasks: string[]
   unreviewedConstraints: string[]
-  reviewGate?: { reviewer: string; observed: boolean; verdict: "pass" | "blocked" | "missing"; blockers: Array<{ id: string; summary: string }> }
+  reviewGate?: {
+    reviewer: string; observed: boolean; verdict: "pass" | "blocked" | "missing"; blockers: Array<{ id: string; summary: string }>
+    stale?: StaleReview
+    pending?: { revision: number; stale?: StaleReview; problem?: ReviewTracking["problem"] }
+  }
 } {
   const missingCriteria = goal.criteria.filter((item) => !item.evidence).map((item) => item.id)
   const openRequiredTasks = goal.tasks.filter((item) => item.required && item.status !== "done").map((item) => item.id)
   const unreviewedConstraints = goal.constraints.filter((item) => !item.review).map((item) => item.id)
+  const receipt = goal.review?.reviewer === requiredReviewer ? goal.review : undefined
+  const tracking = goal.awaitingReview?.reviewer === requiredReviewer ? goal.awaitingReview : undefined
+  const pending = tracking && {
+    revision: tracking.revision,
+    ...(tracking.revision !== goal.revision ? { stale: { expectedRevision: tracking.revision, actualRevision: goal.revision } } : {}),
+    ...(tracking.problem ? { problem: tracking.problem } : {}),
+  }
   const reviewGate = requiredReviewer ? {
     reviewer: requiredReviewer,
-    observed: goal.review?.reviewer === requiredReviewer,
-    verdict: goal.review?.reviewer === requiredReviewer ? goal.review.verdict : "missing" as const,
-    blockers: goal.review?.reviewer === requiredReviewer ? goal.review.blockers : [],
+    observed: receipt !== undefined,
+    verdict: receipt?.verdict ?? "missing" as const,
+    blockers: receipt?.blockers ?? [],
+    ...(receipt?.stale && !pending ? { stale: receipt.stale } : {}),
+    ...(pending ? { pending } : {}),
   } : undefined
+  const completionState = goal.status !== "active" ? goal.status
+    : missingCriteria.length || openRequiredTasks.length || unreviewedConstraints.length ? "preparing"
+    : !reviewGate || (reviewGate.verdict === "pass" && reviewGate.blockers.length === 0) ? "ready"
+    : pending && !pending.problem ? "awaiting-review" : "needs-review"
   return {
-    readyForCompletion: goal.status === "active" && missingCriteria.length === 0 && openRequiredTasks.length === 0 && unreviewedConstraints.length === 0 && (!reviewGate || (reviewGate.verdict === "pass" && reviewGate.blockers.length === 0)),
+    completionState,
+    readyForCompletion: completionState === "ready",
     missingCriteria,
     openRequiredTasks,
     unreviewedConstraints,
@@ -179,17 +203,34 @@ export function reopenGoal(goal: GoalState, expectedRevision: number, reason: st
   }
 }
 
-/** Only the host-observed reviewer hook calls this; never expose it through goal.update. */
-export function recordReview(goal: GoalState, reviewer: string, callID: string, verdict: "pass" | "blocked", findings: Array<{ id: string; summary: string; severity: string; status: "open" | "resolved" }>, now: number): GoalState {
+/** A running review invalidates an earlier pass without claiming that a new review has completed. */
+export function beginReview(goal: GoalState, reviewer: string, now: number): GoalState {
   if (goal.status !== "active") return goal
+  return {
+    ...goal, revision: goal.revision + 1, updatedAt: timestamp(now),
+    review: goal.review && { ...goal.review, verdict: "blocked", blockers: goal.review.blockers.map((item) => ({ ...item })) },
+    awaitingReview: { reviewer, revision: goal.revision + 1 },
+  }
+}
+
+/** Only host-observed reviewer completion calls this; never expose it through goal.update. */
+export function recordReview(goal: GoalState, expectedRevision: number, reviewer: string, callID: string, verdict: "pass" | "blocked", findings: Array<{ id: string; summary: string; severity: string; status: "open" | "resolved" }>, now: number): GoalState {
+  if (goal.status !== "active") return goal
+  const stale = expectedRevision !== goal.revision
   const outstanding = new Map((goal.review?.blockers ?? []).map((item) => [item.id, item]))
   for (const finding of findings) {
-    if (finding.status === "resolved") outstanding.delete(finding.id)
-    else if (["P0", "P1", "high"].includes(finding.severity)) outstanding.set(finding.id, { id: finding.id, summary: finding.summary })
+    if (finding.status === "resolved") {
+      if (!stale) outstanding.delete(finding.id)
+    } else if (["P0", "P1", "high"].includes(finding.severity)) outstanding.set(finding.id, { id: finding.id, summary: finding.summary })
   }
   return {
     ...goal, revision: goal.revision + 1, updatedAt: timestamp(now),
-    review: { reviewer, callID, verdict: verdict === "pass" && outstanding.size === 0 ? "pass" : "blocked", blockers: [...outstanding.values()], at: now },
+    awaitingReview: goal.awaitingReview?.revision === expectedRevision ? undefined : goal.awaitingReview,
+    review: {
+      reviewer, callID, verdict: !stale && verdict === "pass" && outstanding.size === 0 ? "pass" : "blocked",
+      blockers: [...outstanding.values()], at: now,
+      ...(stale ? { stale: { expectedRevision, actualRevision: goal.revision } } : {}),
+    },
   }
 }
 
@@ -205,11 +246,15 @@ export function changeGoal(goal: GoalState, expectedRevision: number, change: Ch
     removedTasks: goal.removedTasks.map((item) => ({ ...item })),
     policy: goal.policy && { adrs: [...goal.policy.adrs], review: [...goal.policy.review] },
     review: goal.review && { ...goal.review, blockers: goal.review.blockers.map((item) => ({ ...item })) },
+    awaitingReview: change.type === "goal.pause" ? undefined : goal.awaitingReview,
     revision: goal.revision + 1,
     updatedAt: timestamp(now),
   }
-  // Keep known blockers across scope changes; any work update requires a fresh review.
-  if (next.review && !["policy.set", "goal.pause", "goal.resume"].includes(change.type)) next.review.verdict = "blocked"
+  // A passing receipt applies to the saved goal, not the next revision.
+  if (next.review?.verdict === "pass") {
+    next.review.verdict = "blocked"
+    next.review.stale = { expectedRevision: goal.revision, actualRevision: next.revision }
+  }
   const idInUse = (id: string) => [...next.criteria, ...next.constraints, ...next.tasks, ...next.removedTasks].some((item) => item.id === id)
   switch (change.type) {
     case "objective.set":
