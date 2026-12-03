@@ -1,4 +1,5 @@
 import type { Change, Completion, GoalState, ReviewReceipt, TaskStatus } from "./core.js"
+import { reviewTrackingProblems } from "./core.js"
 
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/
 const textLimit = 2000
@@ -164,8 +165,8 @@ export function decodeState(value: unknown, sessionID: string): GoalState {
   if (pending) {
     const checkpoint = time(pending.revision)
     const problem = pending.problem
-    if (typeof pending.reviewer !== "string" || !idPattern.test(pending.reviewer) || checkpoint > revision || state.status !== "active" || review?.verdict === "pass" || (problem !== undefined && problem !== "missing-invocation-boundary" && problem !== "misordered-invocation-marker")) throw new Error("Invalid awaiting review state")
-    awaitingReview = { reviewer: pending.reviewer, revision: checkpoint, ...(problem ? { problem } : {}) }
+    if (typeof pending.reviewer !== "string" || !idPattern.test(pending.reviewer) || checkpoint > revision || state.status !== "active" || review?.verdict === "pass" || (problem !== undefined && !reviewTrackingProblems.includes(problem as typeof reviewTrackingProblems[number]))) throw new Error("Invalid awaiting review state")
+    awaitingReview = { reviewer: pending.reviewer, revision: checkpoint, ...(problem ? { problem: problem as typeof reviewTrackingProblems[number] } : {}) }
   }
   return {
     schemaVersion: 1, id: id(state.id), sessionID, objective: initial.objective,

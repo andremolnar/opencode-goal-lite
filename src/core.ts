@@ -29,7 +29,12 @@ export interface Task {
 }
 
 type StaleReview = { expectedRevision: number; actualRevision: number }
-export type ReviewTrackingProblem = "missing-invocation-boundary" | "misordered-invocation-marker"
+export const reviewTrackingProblems = [
+  "missing-invocation-boundary", "misordered-invocation-marker",
+  "parent-history-unavailable", "child-session-unavailable", "child-output-unavailable",
+  "unsupported-completion-envelope", "completion-output-mismatch", "invalid-invocation-marker",
+] as const
+export type ReviewTrackingProblem = (typeof reviewTrackingProblems)[number]
 type ReviewTracking = { reviewer: string; revision: number; problem?: ReviewTrackingProblem }
 export type ReviewReceipt = { reviewer: string; callID: string; verdict: "pass" | "blocked"; blockers: Array<{ id: string; summary: string }>; at: number; stale?: StaleReview }
 export type Completion = { actor: "agent" | "user"; summary: string; at: number }
@@ -134,7 +139,7 @@ export function assess(goal: GoalState, requiredReviewer?: string): {
   reviewGate?: {
     reviewer: string; observed: boolean; verdict: "pass" | "blocked" | "missing"; blockers: Array<{ id: string; summary: string }>
     stale?: StaleReview
-    pending?: { revision: number; stale?: StaleReview; problem?: ReviewTracking["problem"] }
+    pending?: { revision: number; stale?: StaleReview; problem?: ReviewTracking["problem"]; recovery: "wait" | "retry-capture" | "new-reviewer" }
   }
 } {
   const missingCriteria = goal.criteria.filter((item) => !item.evidence).map((item) => item.id)
@@ -146,6 +151,9 @@ export function assess(goal: GoalState, requiredReviewer?: string): {
     revision: tracking.revision,
     ...(tracking.revision !== goal.revision ? { stale: { expectedRevision: tracking.revision, actualRevision: goal.revision } } : {}),
     ...(tracking.problem ? { problem: tracking.problem } : {}),
+    recovery: !tracking.problem ? "wait" as const
+      : ["missing-invocation-boundary", "misordered-invocation-marker", "invalid-invocation-marker"].includes(tracking.problem)
+        ? "new-reviewer" as const : "retry-capture" as const,
   }
   const reviewGate = requiredReviewer ? {
     reviewer: requiredReviewer,

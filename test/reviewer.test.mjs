@@ -174,6 +174,7 @@ test("a 2.3 launch stays blocked until the correlated reviewer completes", async
     const { childID, callID } = await runtime.launch()
     let state = await runtime.call("status")
     assert.equal(state.assessment.readyForCompletion, false)
+    assert.equal(state.assessment.reviewGate.pending.recovery, "wait")
     await assert.rejects(runtime.call("finish", { expectedRevision: state.goal.revision, summary: "Too early", prHandoff: "pending" }), /not ready/)
     await runtime.complete(childID)
     state = await runtime.call("status")
@@ -196,7 +197,10 @@ test("the 2.4 envelope must identify a subagent and match its closing tag", asyn
     const send = (text) => runtime.emit({ ...notice, data: { ...notice.data, text } })
     const changedOpening = notice.data.text.replace("<subagent ", '<background-result kind="subagent" ')
     await send(changedOpening)
-    assert.equal((await runtime.call("status")).assessment.readyForCompletion, false)
+    const rejected = await runtime.call("status")
+    assert.equal(rejected.assessment.readyForCompletion, false)
+    assert.equal(rejected.assessment.reviewGate.pending.problem, "unsupported-completion-envelope")
+    assert.equal(rejected.assessment.reviewGate.pending.recovery, "retry-capture")
     const updated = changedOpening.replace("</subagent>", "</background-result>")
     await send(updated.replace('kind="subagent"', 'kind="shell"'))
     assert.equal((await runtime.call("status")).assessment.readyForCompletion, false)
@@ -498,7 +502,7 @@ for (const variant of ["failure", "cancelled", "malformed", "truncated"]) test(`
   } finally { await runtime.close() }
 })
 
-test("pending correlation survives plugin reload and consumes a missed report from parent context", async () => {
+test("status recovers a missed native report after reload without another model turn or review", async () => {
   const saved = new Map()
   const first = host(saved)
   await first.start()
@@ -516,12 +520,49 @@ test("pending correlation survives plugin reload and consumes a missed report fr
   second.transcripts.set("ses_parent", first.transcripts.get("ses_parent"))
   await second.start()
   try {
-    assert.equal((await second.call("status")).assessment.completionState, "awaiting-review")
-    await second.context("ses_parent", [{ role: "user", content: [{ type: "text", text: event.data.text }], metadata: event.data.metadata }])
     const state = await second.call("status")
+    assert.equal(state.assessment.completionState, "ready")
     assert.equal(state.assessment.reviewGate.verdict, "pass")
     assert.equal(state.goal.review.callID, callID)
+    const writes = second.writes
+    assert.deepEqual(await second.call("status"), state)
+    assert.equal(second.writes, writes)
   } finally { await second.close() }
+})
+
+for (const stage of ["parent-history", "child-session", "child-output"]) test(`status diagnoses ${stage} failure and recovers the existing review`, async () => {
+  const runtime = host()
+  await runtime.start()
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    await runtime.ready()
+    const { childID, callID } = await runtime.launch()
+    runtime.answer(childID, PASS)
+    runtime.remember(runtime.notification(childID, PASS))
+    const method = stage === "child-session" ? "get" : "context"
+    const original = runtime.ctx.session[method]
+    runtime.ctx.session[method] = async (input) => {
+      if (input.sessionID === (stage === "parent-history" ? "ses_parent" : childID)) throw new Error("Fixture transport failure")
+      return original(input)
+    }
+    const failed = await runtime.call("status")
+    assert.equal(failed.assessment.readyForCompletion, false)
+    assert.equal(failed.assessment.completionState, "needs-review")
+    assert.equal(failed.assessment.reviewGate.pending.problem, `${stage}-unavailable`)
+    assert.equal(failed.assessment.reviewGate.pending.recovery, "retry-capture")
+    const writes = runtime.writes
+    assert.deepEqual(await runtime.call("status"), failed)
+    assert.equal(runtime.writes, writes, "Repeated diagnostics must not change goal revision or rewrite tracking")
+    runtime.ctx.session[method] = original
+    const recovered = await runtime.call("status")
+    assert.equal(recovered.assessment.completionState, "ready")
+    assert.equal(recovered.goal.review.callID, callID)
+    assert.equal(recovered.goal.revision, failed.goal.revision + 1, "Only the receipt advances the revision")
+  } finally {
+    console.warn = warn
+    await runtime.close()
+  }
 })
 
 test("an old context notice cannot pass a partial follow-up after reload", async () => {
@@ -565,7 +606,9 @@ test("a queued untracked completion cannot pass a later partial review in the sa
     // Native synthetic timestamps record delivery. A's notification arrives after B's partial output.
     queued.created = runtime.notification(second.childID, PASS).created
     await runtime.emit(queued)
-    assert.equal((await runtime.call("status")).assessment.readyForCompletion, false)
+    const waiting = await runtime.call("status")
+    assert.equal(waiting.assessment.readyForCompletion, false)
+    assert.equal(waiting.assessment.reviewGate.pending.recovery, "wait", "An older queued notice must not trigger another review")
     assert.equal(runtime.saved.get("reviewer/pending").entries.length, 1)
     await runtime.complete(second.childID, BLOCKED)
     const finished = await runtime.call("status")
@@ -593,7 +636,10 @@ for (const variant of ["missing", "wrong", "duplicate", "reasoning-only"]) test(
     const notice = runtime.notification(childID, output)
     child.notificationToken = token
     await runtime.emit(notice)
-    assert.equal((await runtime.call("status")).assessment.readyForCompletion, false)
+    const rejected = await runtime.call("status")
+    assert.equal(rejected.assessment.readyForCompletion, false)
+    assert.equal(rejected.assessment.reviewGate.pending.problem, "invalid-invocation-marker")
+    assert.equal(rejected.assessment.reviewGate.pending.recovery, "new-reviewer")
     assert.equal(runtime.saved.get("reviewer/pending").entries.length, 1)
     await runtime.complete(childID)
     assert.equal((await runtime.call("status")).assessment.readyForCompletion, true)

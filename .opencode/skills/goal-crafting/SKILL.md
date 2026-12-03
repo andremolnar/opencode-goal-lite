@@ -8,7 +8,12 @@ description: Start, continue, or reopen a user's Goal Lite goal with a clear con
 ## Final review
 
 1. Record criterion evidence, constraint notes, and required task completion before requesting the final review. The review gate records the independent judgment. Do not add a separate task or criterion record for the same result.
-2. Read `assessment.completionState` in `tools.goal.status`. When the work is final and the state is `needs-review`, request one review. While it is `awaiting-review`, wait for the automatic host result. Do not poll the child, change the work, or update the goal. If `reviewGate.pending.stale` is present, the in-flight result cannot pass.
+2. Read `assessment.completionState` in `tools.goal.status`. Status can recover an already delivered native receipt without another model turn or reviewer.
+   - When `reviewGate.pending` exists, follow `pending.recovery` before requesting another review. `wait` means await the automatic host result. `retry-capture` means repair the reported capture stage, then call status once to recover the existing result. `new-reviewer` means the original invocation cannot be verified, so use a new child.
+   - If capture still fails, report the blocker. Do not repeat reviews to clear an ambiguity.
+   - Without pending tracking, request one review when the work is final and the state is `needs-review`.
+   - Do not poll the child, change the work, or update the goal while awaiting a current review. If `pending.stale` is present, the in-flight result cannot pass.
+   - If completion-state or runtime fields are absent, verify the loaded build through the project's setup guidance before requesting another review.
 3. When the state is `ready` and the receipt covers the final work, call `tools.goal.finish` with the current revision. Do not record the pass again. If `reviewGate.stale` is present, finish the necessary changes before requesting one fresh review. Use `allowReviewInvalidation: true` only for a necessary correction, not to repeat rejected bookkeeping. If the host cannot verify the original invocation, use a new reviewer child.
 4. When the state is `complete`, stop. `readyForCompletion: false` means the goal cannot finish again.
 
