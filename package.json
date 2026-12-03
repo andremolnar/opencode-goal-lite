@@ -7,7 +7,7 @@
     ".": "./dist/plugin.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node build.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test --experimental-strip-types test/*.test.mjs",
     "test:runtime": "node --test test/runtime.test.mjs",

@@ -19,7 +19,7 @@ for target in "$HOME/.config/opencode/plugins/goal-lite.js" "$HOME/.config/openc
     exit 1
   fi
 done
-ln -s "$PWD/dist/plugin.js" "$HOME/.config/opencode/plugins/goal-lite.js"
+ln -s "$PWD/loader.js" "$HOME/.config/opencode/plugins/goal-lite.js"
 ln -s "$PWD/.opencode/skills/goal-crafting" "$HOME/.config/opencode/skills/goal-crafting"
 ln -s "$PWD/.opencode/commands/goal.md" "$HOME/.config/opencode/commands/goal.md"
 )
@@ -31,11 +31,23 @@ If OpenCode does not find the new files, use `/reload`. Run `opencode plugin lis
 
 To uninstall, first verify that the three links point to this checkout. Then remove only those links. OpenCode V2 plugin storage manages goal state; removing the links does not erase it. Do not delete this checkout or its build output while the links are in use.
 
+### Build and reload an existing installation
+
+The global plugin link now targets `loader.js`, not `dist/plugin.js`. For an older installation, verify that the existing plugin link points to this checkout's `dist/plugin.js`. Replace only that verified symlink with one pointing to this checkout's `loader.js`. Do not overwrite a regular file or another checkout's link. The plugin ID remains `goal-lite`, so this change does not reset its stored goals.
+
+Run `npm run build` after updating the checkout. The build publishes a complete, immutable module graph under `dist/builds/<buildID>/` and atomically selects it in `dist/build.json`. The stable loader imports that versioned path. Reloading a fixed entry URL, or changing only the entry's query string, can retain old transitive modules in a warm host.
+
+For an already loaded installation, touch the linked `loader.js` or use `/reload` after building. No shared-service restart is needed. On a subsequent tool turn, check `tools.goal.status`: require all five goal tools, no setup diagnostic, and a `runtime.buildID` matching `dist/build.json`. Check `runtime.hostVersion` too. Missing runtime fields or a mismatched build ID do not establish readiness. Existing goals and recorded work must remain intact.
+
+The loader never installs or builds at startup. An absent or incomplete versioned build exposes a setup diagnostic instead of silently loading an older implementation. The package's direct `dist/plugin.js` factory remains available for integrations; a custom loader must select a versioned graph if it needs cache-safe reloads.
+
 ## OpenCode 2.x compatibility
 
 Goal Lite 0.1.2 builds against `@opencode/plugin` 2.3.0. It handles OpenCode 2.3 background reviewer launches and OpenCode 2.4 completion notices. The older foreground-result path remains covered by unit tests; that does not establish live-host compatibility with older releases.
 
 Release validation passed the isolated integration test on OpenCode 2.4.1. Unit tests also cover the 2.3 notification format.
+
+The unreleased receipt-recovery port passed both isolated integration cases on OpenCode 2.4.3, including the real global loader's warm-host upgrade. This does not establish the build active during the historical CreativeXHub failure.
 
 Compatibility with later OpenCode 2.x releases is not automatic. After a host upgrade, run the isolated integration test described in [Develop and limits](#develop-and-limits). Goal Lite has no OpenCode V1 entrypoint.
 
@@ -79,6 +91,8 @@ If a completed goal has a gap, describe the missing work in `/goal <the missing 
 
 Goal tools use session-scoped state. `tools.goal.start`, `tools.goal.status`, `tools.goal.update`, `tools.goal.reopen`, and `tools.goal.finish` use revision-checked updates where they change state. The `policy.set` change can save up to 10 relative ADR paths and 10 relative review-policy paths. These paths are pointers, not copies of the policies or proof of compliance.
 
+Status reports the loaded host version and build identity. It first attempts to recover already delivered review receipts from native host history. Recovery can save a receipt and advance the goal revision; repeated status calls after capture do not rewrite it. Status never runs tests, polls a child, starts a reviewer or accepts a parent-written receipt.
+
 To reopen a goal directly, first read `tools.goal.status` in the same session. Then call `tools.goal.reopen({ expectedRevision: <current revision>, reason: "What the user found missing" })`. Reopening keeps the plan and completed tasks. It also keeps the previous completion and reviewer receipt in a bounded history of up to 50 reopenings. It clears recorded criterion evidence and constraint reviews, so the agent must check them again. It retains outstanding findings, and a configured reviewer must give a new pass. Reopening cannot overwrite the goal or use a stale revision. `goal.resume` applies only to paused goals.
 
 The readiness report checks recorded criterion coverage, constraint review notes, and required task status. It does not run tests, commands, models, or reviewers. It does not schedule background work or verify the agent's evidence. Completion is the agent's attestation of work within the agreed scope; human approval, merge, and deployment are separate. Use "ready for human review" only when a PR is open and no **known** P0/P1 (or equivalent blocking) findings remain after applicable checks and review. If PR creation is not authorized, report that the handoff is pending.
@@ -98,12 +112,12 @@ The reviewer must end with one line: `GOAL_LITE_REVIEW_JSON: {"verdict":"pass","
 ### Complete a goal with a required review
 
 1. Record criterion evidence, constraint notes, and required task completion before requesting the final review. The review gate records the independent judgment; do not record that result again as evidence or a task update.
-2. When `assessment.completionState` is `needs-review` and the work is final, request one review. While the state is `awaiting-review`, wait for the automatic host result without changing the work or the goal. If the host cannot verify that invocation, use a new reviewer child.
+2. If `assessment.reviewGate.pending` exists, follow its `recovery` action before requesting another review. `wait` means await the automatic host result without changing the work or goal. `retry-capture` means repair the reported capture stage, then call status once to recover the existing result. `new-reviewer` means use a new child because the original invocation cannot be verified. If capture remains unavailable, report the blocker rather than repeating reviews. Without pending tracking, request one review when `assessment.completionState` is `needs-review` and the work is final.
 3. When the state is `ready` and the receipt covers the final work, call `finish` at the current revision without more bookkeeping. The result reports `completionState: "complete"` with `readyForCompletion: false` because the completed goal cannot finish again.
 
 Goal Lite rejects `criterion.record`, `constraint.review`, and `task.status` during a current review of a prepared goal and after a current pass. The rejected update makes no write. For a necessary correction, pass `allowReviewInvalidation: true` alongside `expectedRevision` and `change`, then request a fresh review after preparing the final work. Other edits still invalidate the exact revision. An early review is allowed, but later goal updates can make its result stale. When `assessment.reviewGate.stale` is present, it reports the expected and actual revisions at invalidation, not a reviewer finding.
 
-`assessment.reviewGate.pending.stale` identifies a review that no longer matches the goal revision. `pending.problem` identifies a missing native invocation boundary or a matching invocation marker that follows the review result. Use a new child when the result cannot be verified. Session deletion removes the affected pending state without clearing any known blocker.
+`assessment.reviewGate.pending.stale` identifies a review that no longer matches the goal revision. `pending.problem` identifies the failed capture stage without including transcript text. Native-history, child-session and child-output read failures, unsupported envelopes and output mismatches permit capture recovery. Missing invocation boundaries and invalid or misordered invocation markers require a new child unless the original native evidence becomes available. Session deletion removes the affected pending state without clearing any known blocker. `wait` does not independently prove the reviewer is still running.
 
 ### Review receipt binding
 
@@ -111,7 +125,7 @@ For each invocation, Goal Lite adds a fresh random marker to the review prompt a
 
 When a reviewer is configured, `finish` also requires `prHandoff: "open" | "pending" | "not-applicable"`. The `pending` value records PR creation in the completion summary and next steps without blocking completion. The reviewer's findings remain its judgment; the plugin does not verify later code changes or whether a PR exists. Check the final diff, and report an unopened PR as a handoff step when the project requires one.
 
-Pending correlation survives plugin reloads in OpenCode plugin storage. It contains identifiers, revisions, timestamps, the invocation marker, the invoking parent assistant-message ID, and an optional previous child assistant-message ID, not copied transcripts. Host events and ordinary parent context requests trigger recovery. Recovery reads ordered native parent history, not model-context messages. It accepts only synthetic completion messages after the saved invocation boundary whose text matches the child's completed output and current marker. Timestamps are consistency checks, not invocation identity: synthetic timestamps record inbox delivery. The fresh output marker prevents an older queued report from passing a partial follow-up, including within one parent message.
+Pending correlation survives plugin reloads in OpenCode plugin storage. It contains identifiers, revisions, timestamps, the invocation marker, the invoking parent assistant-message ID, and an optional previous child assistant-message ID, not copied transcripts. Host events, ordinary parent context requests and status calls trigger recovery. Recovery reads ordered native parent history, not model-context messages. It accepts only synthetic completion messages after the saved invocation boundary whose text matches the child's completed output and current marker. Timestamps are consistency checks, not invocation identity: synthetic timestamps record inbox delivery. The fresh output marker prevents an older queued report from passing a partial follow-up, including within one parent message.
 
 If the invocation boundary or matching output is unavailable, including after history compaction, the gate stays closed. Pending entries from earlier builds without the boundary or marker are retired without changing goal attestations or granting a pass. Request a fresh review on a new child when an existing entry cannot be verified. Duplicate reports cannot restore a pass after a goal update.
 
@@ -138,9 +152,9 @@ To run the disposable OpenCode V2 integration test after building, set `OPENCODE
 OPENCODE_BIN="$(command -v opencode)" npm run test:runtime
 ```
 
-The integration test uses an isolated server, fresh storage, and a local fake model endpoint. It verifies that accidental bookkeeping cannot invalidate a prepared review during review, across a reload, or after the pass. It also verifies that an older completed notice and a partial pass leave the gate closed, and that a fresh review explicitly resolves a blocker before the same goal completes. The test does not use provider credentials or paid model calls. `npm test` skips this test unless `OPENCODE_BIN` is set.
+The two integration cases use isolated servers, fresh storage and a local fake model endpoint. One loads the package directly. The other exercises the real global loader with an explicitly configured fixture reviewer, upgrades an older capture implementation in a warm host, and checks the new transitive modules, build identity and retained goal. Both cases finish after exactly one passing review, reopen for follow-up checks, reject an older queued notice and a partial pass, and require explicit blocker resolution. Bookkeeping stays protected during review, across reload and after the pass. The tests do not use provider credentials or paid model calls. `npm test` skips these cases unless `OPENCODE_BIN` is set.
 
-Tests cover transitions, stale revisions, explicit reopening, repeated completion, and concurrent updates within one process. They also cover native-history recovery, missing invocation boundaries, replay after reload, queued notices from untracked invocations within one parent message, invocation markers, identity checks, partial and failed output, parallel finish rejection, deletion cleanup, capacity recovery, and transport failures. Contrasting project policy fixtures and older foreground reviewer results remain covered by unit tests. An earlier live-host test exercised manual compaction and restart. Reopening, pending-review recovery through compaction, and automatic overflow compaction have not been tested on a disposable live V2 host.
+Tests cover transitions, stale revisions, explicit reopening, repeated completion, and concurrent updates within one process. They also cover native-history and status-only recovery, failed capture stages, immutable builds, global/local precedence, missing invocation boundaries, replay after reload, queued notices from untracked invocations within one parent message, invocation markers, identity checks, partial and failed output, parallel finish rejection, deletion cleanup, capacity recovery, and transport failures. Contrasting project policy fixtures and older foreground reviewer results remain covered by unit tests. An earlier live-host test exercised manual compaction and restart. Pending-review recovery through compaction and automatic overflow compaction have not been tested on a disposable live V2 host.
 
 OpenCode V2 plugin storage has no documented cross-process compare-and-swap. Concurrent writes to the same session from two server processes are unsupported. A session has one goal; completion can be explicitly reopened, but it cannot be replaced with a different goal in that session.
 

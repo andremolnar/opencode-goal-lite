@@ -2,18 +2,19 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
+import { publishBuild } from "../build.mjs"
 
 const PASS = 'GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}'
 const BLOCKED = 'GOAL_LITE_REVIEW_JSON: {"verdict":"blocked","findings":[{"id":"fixture-defect","summary":"Final follow-up blocker","severity":"P1","status":"open"}]}'
 const RESOLVED = 'GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[{"id":"fixture-defect","summary":"Rechecked fix","severity":"P1","status":"resolved"}]}'
 const root = fileURLToPath(new URL("..", import.meta.url))
 
-test("OpenCode V2 protects prepared reviews and isolates reused-reviewer completions across reloads", {
+for (const mode of ["package", "loader"]) test(`OpenCode V2 captures one review and protects reused-reviewer completions (${mode})`, {
   skip: !process.env.OPENCODE_BIN,
   timeout: 40_000,
 }, async () => {
@@ -106,6 +107,25 @@ test("OpenCode V2 protects prepared reviews and isolates reused-reviewer complet
   ])
   try {
     await symlink(join(root, "node_modules"), join(fixture, "node_modules"))
+    let oldBuildID
+    const packageDirectory = join(fixture, "goal-lite")
+    const dist = join(packageDirectory, "dist")
+    const loaderFile = join(packageDirectory, "loader.js")
+    if (mode === "loader") {
+      await mkdir(dist, { recursive: true })
+      await symlink(join(root, "node_modules"), join(packageDirectory, "node_modules"))
+      await writeFile(join(packageDirectory, "package.json"), '{"type":"module"}')
+      for (const name of ["plugin", "core", "codec", "store", "review", "reviewer"]) {
+        await cp(join(root, "dist", `${name}.js`), join(dist, `${name}.js`))
+      }
+      const core = await readFile(join(dist, "core.js"), "utf8")
+      await writeFile(join(dist, "core.js"), core.replace('completionState,', 'completionState: "old-build",'))
+      const capture = await readFile(join(dist, "reviewer.js"), "utf8")
+      assert.ok(capture.includes('subagent|background-result kind="subagent"'))
+      await writeFile(join(dist, "reviewer.js"), capture.replace('subagent|background-result kind="subagent"', "subagent"))
+      oldBuildID = await publishBuild(dist)
+      await cp(new URL("../loader.js", import.meta.url), loaderFile)
+    }
     const pluginDirectory = join(fixture, "plugin")
     await mkdir(pluginDirectory)
     const pluginFile = join(pluginDirectory, "index.ts")
@@ -121,7 +141,9 @@ export default Plugin.define({
       info: { ...Provider.Info.empty(providerID), activation: "enabled", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: ${JSON.stringify(`http://127.0.0.1:${model.address().port}/v1`)}, apiKey: "fixture-only" } },
       models: ["fixture-parent", "fixture-reviewer", "fixture-worker"].map((id) => Model.Info.default(providerID, Model.ID.make(id))),
     }))
-    const cleanup = await createGoalLitePlugin({ requiredReviewer: "reviewer" }).setup(ctx)
+    const cleanup = ${mode === "package"
+      ? 'await createGoalLitePlugin({ requiredReviewer: "reviewer" }).setup(ctx)'
+      : `await (await import(${JSON.stringify(pathToFileURL(loaderFile).href)})).default.setup({ ...ctx, options: { requiredReviewer: "reviewer" } })`}
     await ctx.session.hook("title", (event) => { event.result = "Goal Lite fixture" })
     await ctx.command.transform((editor) => editor.add({
       name: "fixture",
@@ -135,6 +157,17 @@ export default Plugin.define({
           let state = await call("start", { objective: "Verify background review", criteria: [{ id: "works", text: "Works" }], constraints: [], tasks: [] })
           result = await call("update", { expectedRevision: state.goal.revision, change: { type: "criterion.record", id: "works", evidence: { kind: "manual", reference: "fixture", summary: "Checked" } } })
           await ctx.session.prompt({ sessionID, text: "Launch the fixture reviewer." })
+        } else if (prompt.text === "probe") {
+          result = await call("start", { objective: "Verify loaded build", criteria: [{ id: "works", text: "Works" }], constraints: [], tasks: [] })
+          result = await call("status")
+        } else if (prompt.text === "launch") {
+          const state = await call("status")
+          result = await call("update", { expectedRevision: state.goal.revision, change: { type: "criterion.record", id: "works", evidence: { kind: "manual", reference: "fixture", summary: "Checked" } } })
+          await ctx.session.prompt({ sessionID, text: "Launch the fixture reviewer." })
+        } else if (prompt.text === "reopen") {
+          const state = await call("status")
+          result = await call("reopen", { expectedRevision: state.goal.revision, reason: "Verify follow-up receipt isolation" })
+          result = await call("update", { expectedRevision: result.goal.revision, change: { type: "criterion.record", id: "works", evidence: { kind: "manual", reference: "fixture", summary: "Checked" } } })
         } else if (prompt.text.startsWith("bookkeeping-")) {
           const before = await call("status")
           let message
@@ -147,7 +180,7 @@ export default Plugin.define({
         } else if (prompt.text === "followup") {
           await ctx.session.prompt({ sessionID, text: "Continue the fixture review." })
           result = await call("status")
-        } else if (prompt.text === "finish") {
+        } else if (prompt.text === "finish" || prompt.text === "finish-first") {
           const state = await call("status")
           result = await call("finish", { expectedRevision: state.goal.revision, summary: "Fixture reviewed", prHandoff: "pending" })
         } else {
@@ -208,7 +241,27 @@ export default Plugin.define({
     await request(`/api/plugin?location%5Bdirectory%5D=${encodeURIComponent(fixture)}`)
     await waitFor(async () => Number(await readFile(join(fixture, "generation.json"), "utf8")) === 1)
     const command = (text) => request(`/api/session/${sessionID}/command`, { name: "fixture", text })
-    await command("prepare")
+    if (mode === "loader") {
+      await command("probe")
+      const before = JSON.parse(await readFile(join(fixture, "probe.json"), "utf8"))
+      assert.equal(before.assessment.completionState, "old-build")
+      assert.equal(before.runtime.buildID, oldBuildID)
+      assert.equal(before.runtime.hostVersion, info.version)
+      for (const name of ["core", "reviewer"]) await cp(join(root, "dist", `${name}.js`), join(dist, `${name}.js`))
+      const buildID = await publishBuild(dist)
+      assert.notEqual(buildID, oldBuildID)
+      await writeFile(pluginFile, plugin + "\n// Reload the real loader after rebuilding its transitive modules.\n")
+      await waitFor(async () => Number(await readFile(join(fixture, "generation.json"), "utf8")) > 1)
+      await command("upgraded")
+      const upgraded = JSON.parse(await readFile(join(fixture, "upgraded.json"), "utf8"))
+      assert.equal(upgraded.runtime.buildID, buildID)
+      assert.equal(upgraded.assessment.completionState, "preparing")
+      assert.equal(upgraded.goal.id, before.goal.id)
+      assert.equal(upgraded.goal.revision, before.goal.revision)
+      await command("launch")
+    } else {
+      await command("prepare")
+    }
     await deadline(started)
     await request(`/api/experimental/session/${sessionID}/wait`, {})
     await command("pending")
@@ -223,8 +276,9 @@ export default Plugin.define({
     }
     await assertProtected("pending")
 
+    const initialGeneration = Number(await readFile(join(fixture, "generation.json"), "utf8"))
     await writeFile(pluginFile, plugin + "\n// Reload the fixture plugin while the reviewer is running.\n")
-    await waitFor(async () => Number(await readFile(join(fixture, "generation.json"), "utf8")) > 1)
+    await waitFor(async () => Number(await readFile(join(fixture, "generation.json"), "utf8")) > initialGeneration)
     await assertProtected("reloaded")
     releaseReview()
     // The completion event and parent resumption use the real host, not a simulated hook callback.
@@ -233,6 +287,14 @@ export default Plugin.define({
     await command("completed")
     assert.equal(JSON.parse(await readFile(join(fixture, "completed.json"), "utf8")).assessment.readyForCompletion, true)
     await assertProtected("passed")
+    assert.equal(reviewerRequests, 1)
+    await command("finish-first")
+    const first = JSON.parse(await readFile(join(fixture, "finish-first.json"), "utf8"))
+    assert.equal(first.goal.status, "complete")
+    assert.equal(first.assessment.completionState, "complete")
+    assert.equal(first.goal.review.reviewer, "reviewer")
+    assert.equal(reviewerRequests, 1, "Completion must not need a redundant review")
+    await command("reopen")
 
     assert.ok(childID, "The parent must receive the first child handle")
     followup = true

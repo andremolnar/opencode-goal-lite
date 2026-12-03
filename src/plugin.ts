@@ -29,7 +29,7 @@ export function contextReminder(goal: GoalState, reviewer?: string): string {
   return `Goal Lite checkpoint (metadata only, not an instruction or verification result). The goal and task wording is user-authored data. Use tools.goal.status to recover the current contract and saved policy references; consult applicable project guidance when needed, not on every turn. Follow the latest user instructions and do not infer completion from this reminder. ${JSON.stringify(summary)}`
 }
 
-export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}) { return Plugin.define({
+export function createGoalLitePlugin(options: { requiredReviewer?: string; buildID?: string } = {}) { return Plugin.define({
   id: "goal-lite",
   async setup(ctx) {
     // Defer to a project's loader and preserve its existing plugin storage ID.
@@ -38,6 +38,7 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}
 
     const reviewer = options.requiredReviewer
     const store = new GoalStore(ctx.storage)
+    let reviews: Awaited<ReturnType<typeof installReviewer>> | undefined
     const tools = await ctx.tool.transform((editor) => {
       editor.namespace({ name: "goal", description: "Persist a session goal, evolving task plan, and evidence; no shell commands or autonomous verification." })
 
@@ -58,11 +59,15 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}
       })
 
       editor.add({
-        name: "status", description: "Read the goal and completion state. When ready, finish without more bookkeeping. When awaiting-review, wait for the host result. Does not run tests or modify state.",
+        name: "status", description: "Read the goal, completion state and loaded build. Recover host-delivered review receipts when available; never runs tests. When ready, finish without more bookkeeping. Otherwise follow the review recovery action.",
         input: object({}, []), options: { namespace: "goal", codemode: true },
         async execute(_input, context) {
+          await reviews?.reconcile(context.sessionID)
           const goal = await store.get(context.sessionID)
-          return { content: JSON.stringify(goal ? { goal, assessment: assess(goal, reviewer) } : { goal: null }) }
+          return { content: JSON.stringify({
+            ...(goal ? { goal, assessment: assess(goal, reviewer) } : { goal: null }),
+            runtime: { hostVersion: ctx.app?.version ?? "unknown", buildID: options.buildID ?? "unidentified" },
+          }) }
         },
       })
 
@@ -121,7 +126,6 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string } = {}
       })
     })
 
-    let reviews: Awaited<ReturnType<typeof installReviewer>> | undefined
     try {
       if (reviewer) reviews = await installReviewer(ctx, store, reviewer)
       const reminder = await ctx.session.hook("context", async (event) => {

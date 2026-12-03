@@ -67,7 +67,7 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
   let operations = Promise.resolve()
   let stream: Promise<void> | undefined
   const registrations: Array<{ dispose(): Promise<void> }> = []
-  const warn = () => { if (!closed) console.warn("Goal Lite could not capture a reviewer completion. The review gate remains closed; retry the review if needed.") }
+  const warn = () => { if (!closed) console.warn("Goal Lite could not capture a reviewer completion. The review gate remains closed; inspect goal.status before requesting another review.") }
   const serialize = (operation: () => Promise<void>): Promise<void> => {
     const next = operations.then(() => closed ? undefined : operation())
     operations = next.catch(() => {})
@@ -140,25 +140,44 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
   async function accept(notice: Notice) {
     const metadata = notice.metadata
     if (metadata.source !== "subagent" || typeof metadata.childID !== "string") return
+    const checkpoint = pending.get(metadata.childID)
+    if (!checkpoint || checkpoint.parentID !== notice.parentID || checkpoint.reviewer !== reviewer || notice.created < checkpoint.startedAt) return
     // OpenCode 2.4 wraps native notices in background-result; 2.3 uses subagent.
     const header = notice.text.match(/^<(subagent|background-result kind="subagent") sessionID="([^"]+)" state="([^"]+)"[ >]/)
-    if (!header || header[2] !== metadata.childID) return
+    if (!header || header[2] !== metadata.childID) {
+      await updateTracking(checkpoint, "unsupported-completion-envelope")
+      return
+    }
     const closing = header[1] === "subagent" ? "</subagent>" : "</background-result>"
-    if (!notice.text.endsWith(closing)) return
+    if (!notice.text.endsWith(closing)) {
+      await updateTracking(checkpoint, "unsupported-completion-envelope")
+      return
+    }
     // A completed busy period can still have outstanding background work.
     if (header[3] === "running") return
     if (!["completed", "error", "cancelled"].includes(String(metadata.state)) || header[3] !== metadata.state) return
-    const checkpoint = pending.get(metadata.childID)
-    if (!checkpoint) return
-    if (checkpoint.parentID !== notice.parentID || checkpoint.reviewer !== reviewer || notice.created < checkpoint.startedAt) return
+    const described = notice.text.slice(0, notice.text.indexOf("\n")).endsWith(` [goal-lite:${checkpoint.notificationToken}]">`)
+    // Do not diagnose an older queued notice against a newer child's partial output.
+    if (metadata.state === "completed" && !described
+      && !notice.text.split("\n").includes(`GOAL_LITE_REVIEW_INVOCATION: ${checkpoint.notificationToken}`)) return
     // The event stream is server-wide. Check identity and completion against live child data.
-    const child = await ctx.session.get({ sessionID: checkpoint.childID }, { signal: controller.signal })
+    let child: Awaited<ReturnType<typeof ctx.session.get>>
+    try { child = await ctx.session.get({ sessionID: checkpoint.childID }, { signal: controller.signal }) }
+    catch {
+      await updateTracking(checkpoint, "child-session-unavailable")
+      return
+    }
     if (child.parentID !== checkpoint.parentID || child.agent !== reviewer || child.location.directory !== ctx.location.directory) return
     if (child.time.idle === undefined || child.time.idle < checkpoint.startedAt || child.time.idle < (child.time.busy ?? 0) || child.time.idle > notice.created) return
     let report: ReviewReport = { verdict: "blocked", findings: [] }
     if (metadata.state === "completed") {
       if (child.outcome !== "succeeded") return
-      const messages = await ctx.session.context({ sessionID: checkpoint.childID }, { signal: controller.signal })
+      let messages: Awaited<ReturnType<typeof ctx.session.context>>
+      try { messages = await ctx.session.context({ sessionID: checkpoint.childID }, { signal: controller.signal }) }
+      catch {
+        await updateTracking(checkpoint, "child-output-unavailable")
+        return
+      }
       let assistant: Extract<(typeof messages)[number], { type: "assistant" }> | undefined
       for (const message of messages) {
         if (message.type === "user") assistant = undefined
@@ -170,8 +189,17 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       const output = text(assistant.content)
       // Delivery time cannot identify the invocation. An older queued report cannot contain this fresh challenge.
       const markers = [...output.matchAll(/^GOAL_LITE_REVIEW_INVOCATION: ([^\n]+)$/gm)]
-      if (markers.length !== 1 || markers[0]?.[1] !== checkpoint.notificationToken) return
-      if (!notice.text.endsWith(`\n${output}\n${closing}`)) return
+      if (markers.length !== 1 || markers[0]?.[1] !== checkpoint.notificationToken) {
+        // An older queued notice is not evidence that this invocation produced invalid output.
+        if (described) {
+          await updateTracking(checkpoint, "invalid-invocation-marker")
+        }
+        return
+      }
+      if (!notice.text.endsWith(`\n${output}\n${closing}`)) {
+        await updateTracking(checkpoint, "completion-output-mismatch")
+        return
+      }
       const reportStart = output.search(/^GOAL_LITE_REVIEW_JSON:/m)
       if (reportStart >= 0 && markers[0].index > reportStart) {
         await updateTracking(checkpoint, "misordered-invocation-marker")
@@ -183,8 +211,7 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
     } else {
       // Failed executions may have no assistant output. Accept only the host's echoed invocation description.
       // Later automatic rounds can use the child's original title instead; an unmatched failure stays pending.
-      const firstLine = notice.text.slice(0, notice.text.indexOf("\n"))
-      if (!firstLine.endsWith(` [goal-lite:${checkpoint.notificationToken}]">`)) return
+      if (!described) return
       if (child.outcome !== (metadata.state === "error" ? "failed" : "interrupted")) return
     }
     if (closed) return
@@ -197,7 +224,12 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
     const reviews = [...pending.values()].filter((entry) => entry.parentID === parentID)
     if (!reviews.length) return
     // Model context is only a wake-up signal. Read ordered, timestamped host messages as the authority.
-    const messages = await ctx.session.context({ sessionID: parentID }, { signal: controller.signal })
+    let messages: Awaited<ReturnType<typeof ctx.session.context>>
+    try { messages = await ctx.session.context({ sessionID: parentID }, { signal: controller.signal }) }
+    catch {
+      for (const review of reviews) await updateTracking(review, "parent-history-unavailable")
+      return
+    }
     for (const review of reviews) {
       const boundary = messages.findIndex((message) => message.id === review.parentMessageID && message.type === "assistant")
       if (boundary < 0) {

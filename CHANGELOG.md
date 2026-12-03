@@ -4,6 +4,16 @@ Goal Lite follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Th
 
 ## [Unreleased]
 
+### Changed
+
+- Install the global plugin through `loader.js` and verify the active build and host version through status. Existing installations linked to `dist/plugin.js` must replace only their verified checkout symlink. The neutral plugin ID, optional reviewer gate, local-project precedence and stored goals remain unchanged.
+
+### Fixed
+
+- Load complete versioned module graphs after a rebuild instead of retaining cached dependency code in a warm host. Recover delivered native review receipts from status without another model turn or reviewer.
+- Distinguish waiting from failed capture stages and report whether to recover the existing result or use a new reviewer child. Preserve exact revision, native attribution, invocation binding, replay rejection and unresolved blockers.
+- Port the receipt-recovery fix and regression coverage from [CreativeXHub #510](https://github.com/snklinc/creativexhub/issues/510) and [PR #517](https://github.com/snklinc/creativexhub/pull/517). Native-host coverage includes one-review completion, retained goals and a warm-loader upgrade. These checks do not establish which build was active in the historical failure.
+
 ### Security
 
 - Override vulnerable OpenCode SDK dependencies with `cross-spawn` 7.1.0, `glob` 14.0.7, `minimatch` 11.0.10, and `tar` 8.0.5. This addresses the Windows command-injection, pattern-matching, and archive-handling advisories behind the 20 findings recorded for 0.1.2. The SDK remains pinned to 2.3.0. These are version overrides, not an SDK compatibility patch: tar 8 is incompatible with the SDK's internal `pacote` installer, which Goal Lite does not call. Users of that installer must manage its compatibility separately.
