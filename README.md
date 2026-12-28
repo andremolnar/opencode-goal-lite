@@ -1,6 +1,12 @@
 # Goal Lite for OpenCode V2
 
-Goal Lite is an **OpenCode V2 plugin** that tracks one goal per session. Use `/goal` to start or continue work. In Desktop, select **Goal** to [inspect the saved progress beside the conversation](#inspect-a-goal-in-desktop). The agent does the work with its normal tools.
+Goal Lite is an **OpenCode V2 plugin** that tracks one goal per session. Use `/goal` to start or continue work with your agent.
+
+**The live goal panel is now available in OpenCode Desktop.** [Enable it from the source checkout](#enable-the-desktop-panel), then select **Goal** in the title bar. The read-only panel updates beside your conversation as the agent saves progress. You can [inspect the evidence for each criterion](#inspect-a-goal-in-desktop), see which tasks are blocked and check the latest review.
+
+![Goal Lite’s Tasks tab in OpenCode Desktop showing five completed tasks and recorded evidence for all five criteria](docs/images/goal-lite-tasks.jpg)
+
+_Example: The Tasks tab shows the work on [issue #5](https://github.com/andremolnar/opencode-goal-lite/issues/5). The summary records the PR handoff as it stood when the goal was completed._
 
 ## Install (from source)
 
@@ -84,6 +90,7 @@ Review these pins when updating the SDK. Remove them only when the dependency tr
 
 - **Start a goal:** `/goal <desired outcome>` helps the agent record an objective, observable success criteria, constraints, and tasks. The agent begins the first actionable task in the same turn.
 - **Continue a goal:** `/goal` continues the active goal in the current session. The agent can change the task list and record evidence as work progresses.
+- **Follow progress in Desktop:** Open **Goal** beside the conversation to inspect criteria, tasks, review findings and completion history as they change.
 - **Correct a completed goal:** If you identify missing work on that same goal, `/goal <missing work>` can reopen it. Start a different goal in a new session.
 - **Keep context:** The plugin stores goal state for the session. After compaction, a short reminder directs the agent to the full state. A readiness report checks the recorded state but does not run tests or verify the evidence.
 
