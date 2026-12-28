@@ -1,14 +1,16 @@
 {
+  "extends": "./tsconfig.strict.json",
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2024",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "rootDir": "src",
     "outDir": "dist",
-    "strict": true,
+    "types": ["node"],
     "declaration": true,
-    "noUncheckedIndexedAccess": true,
+    "noEmitOnError": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/gui"]
 }

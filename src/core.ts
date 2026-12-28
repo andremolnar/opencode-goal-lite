@@ -1,66 +1,14 @@
-/** Pure, versioned state model. No OpenCode API, process, filesystem, or network access. */
-export type TaskStatus = "todo" | "doing" | "blocked" | "done" | "cancelled"
-
-export interface Evidence {
-  kind: "command" | "file" | "review" | "manual"
-  reference: string
-  summary: string
-  recordedAt: number
-}
-
-export interface Criterion {
-  id: string
-  text: string
-  evidence?: Evidence
-}
-
-export interface Constraint {
-  id: string
-  text: string
-  review?: { note: string; at: number }
-}
-
-export interface Task {
-  id: string
-  text: string
-  status: TaskStatus
-  required: boolean
-  reason?: string
-}
-
-type StaleReview = { expectedRevision: number; actualRevision: number }
-export const reviewTrackingProblems = [
-  "missing-invocation-boundary", "misordered-invocation-marker",
-  "parent-history-unavailable", "child-session-unavailable", "child-output-unavailable",
-  "unsupported-completion-envelope", "completion-output-mismatch", "invalid-invocation-marker",
-] as const
-export type ReviewTrackingProblem = (typeof reviewTrackingProblems)[number]
-type ReviewTracking = { reviewer: string; revision: number; problem?: ReviewTrackingProblem }
-export type ReviewReceipt = { reviewer: string; callID: string; verdict: "pass" | "blocked"; blockers: Array<{ id: string; summary: string }>; at: number; stale?: StaleReview }
-export type Completion = { actor: "agent" | "user"; summary: string; at: number }
-
-export interface GoalState {
-  schemaVersion: 1
-  id: string
-  sessionID: string
-  objective: string
-  status: "active" | "paused" | "complete"
-  revision: number
-  updatedAt: number
-  criteria: Criterion[]
-  constraints: Constraint[]
-  tasks: Task[]
-  removedTasks: Array<{ id: string; reason: string; removedAt: number }>
-  /** Pointers to the active project's guidance, not copied rules or validated policy. */
-  policy?: { adrs: string[]; review: string[] }
-  /** Captured from a completed reviewer tool call, never from goal.update input. */
-  review?: ReviewReceipt
-  /** Most recent host-observed invocation awaiting a receipt. Not proof the child is still running. */
-  awaitingReview?: ReviewTracking
-  completion?: Completion
-  /** Previous completion attestations retained when this session's goal is explicitly reopened. */
-  completionHistory?: Array<{ completion: Completion; reason: string; reopenedAt: number; review?: ReviewReceipt }>
-}
+import type { GoalState } from "./schema.js"
+export type { GoalState, ReviewTrackingProblem } from "./schema.js"
+export type Criterion = GoalState["criteria"][number]
+export type Constraint = GoalState["constraints"][number]
+export type Task = GoalState["tasks"][number]
+export type TaskStatus = Task["status"]
+export type Evidence = NonNullable<Criterion["evidence"]>
+export type Completion = NonNullable<GoalState["completion"]>
+export type ReviewReceipt = NonNullable<GoalState["review"]>
+type StaleReview = NonNullable<ReviewReceipt["stale"]>
+type ReviewTracking = NonNullable<GoalState["awaitingReview"]>
 
 export type Change =
   | { type: "objective.set"; text: string }
@@ -129,7 +77,6 @@ export function createGoal(input: {
   }
 }
 
-/** Records coverage; never calls the recorded command or certifies the truth of a summary. */
 export function assess(goal: GoalState, requiredReviewer?: string): {
   completionState: "complete" | "paused" | "preparing" | "awaiting-review" | "needs-review" | "ready"
   readyForCompletion: boolean
@@ -177,7 +124,6 @@ export function assess(goal: GoalState, requiredReviewer?: string): {
   }
 }
 
-/** A transparent attestation, not an independent semantic proof or approval request. */
 export function completeGoal(goal: GoalState, expectedRevision: number, input: { actor: "agent" | "user"; summary: string }, now: number, requiredReviewer?: string): GoalState {
   if (goal.revision !== expectedRevision) throw new Error("Goal changed; refresh before completing")
   if (!assess(goal, requiredReviewer).readyForCompletion) throw new Error("Goal is not ready for completion; check review gate and recorded work")
@@ -191,7 +137,6 @@ export function completeGoal(goal: GoalState, expectedRevision: number, input: {
   }
 }
 
-/** Reopen only a completed goal. Keep its prior attestation while requiring fresh evidence and review. */
 export function reopenGoal(goal: GoalState, expectedRevision: number, reason: string, now: number): GoalState {
   if (goal.revision !== expectedRevision) throw new Error("Goal changed; refresh before reopening")
   if (goal.status !== "complete" || !goal.completion) throw new Error("Only a completed goal can be reopened")
@@ -203,15 +148,14 @@ export function reopenGoal(goal: GoalState, expectedRevision: number, reason: st
   }
   return {
     ...goal, status: "active", revision: goal.revision + 1, updatedAt: at,
-    criteria: goal.criteria.map(({ evidence: _evidence, ...item }) => ({ ...item })),
-    constraints: goal.constraints.map(({ review: _review, ...item }) => ({ ...item })),
+    criteria: goal.criteria.map(({ id, text }) => ({ id, text })),
+    constraints: goal.constraints.map(({ id, text }) => ({ id, text })),
     review: goal.review && { ...goal.review, verdict: "blocked", blockers: goal.review.blockers.map((item) => ({ ...item })) },
     completion: undefined,
     completionHistory: [...(goal.completionHistory ?? []), prior],
   }
 }
 
-/** A running review invalidates an earlier pass without claiming that a new review has completed. */
 export function beginReview(goal: GoalState, reviewer: string, now: number): GoalState {
   if (goal.status !== "active") return goal
   return {
@@ -221,7 +165,6 @@ export function beginReview(goal: GoalState, reviewer: string, now: number): Goa
   }
 }
 
-/** Only host-observed reviewer completion calls this; never expose it through goal.update. */
 export function recordReview(goal: GoalState, expectedRevision: number, reviewer: string, callID: string, verdict: "pass" | "blocked", findings: Array<{ id: string; summary: string; severity: string; status: "open" | "resolved" }>, now: number): GoalState {
   if (goal.status !== "active") return goal
   const stale = expectedRevision !== goal.revision
@@ -258,7 +201,6 @@ export function changeGoal(goal: GoalState, expectedRevision: number, change: Ch
     revision: goal.revision + 1,
     updatedAt: timestamp(now),
   }
-  // A passing receipt applies to the saved goal, not the next revision.
   if (next.review?.verdict === "pass") {
     next.review.verdict = "blocked"
     next.review.stale = { expectedRevision: goal.revision, actualRevision: next.revision }
@@ -267,8 +209,8 @@ export function changeGoal(goal: GoalState, expectedRevision: number, change: Ch
   switch (change.type) {
     case "objective.set":
       next.objective = nonempty(change.text, "objective")
-      next.criteria = next.criteria.map(({ evidence: _evidence, ...item }) => item)
-      next.constraints = next.constraints.map(({ review: _review, ...item }) => item)
+      next.criteria = next.criteria.map(({ id, text }) => ({ id, text }))
+      next.constraints = next.constraints.map(({ id, text }) => ({ id, text }))
       next.tasks = next.tasks.map((item) => ({ ...item, status: "todo", reason: undefined }))
       break
     case "criterion.add":

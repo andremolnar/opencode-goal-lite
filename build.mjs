@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:f
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
-/** Publish a complete, immutable module graph before switching the loader's manifest. */
 export async function publishBuild(directory) {
   const files = (await readdir(directory)).filter((file) => file.endsWith(".js")).sort()
   if (!files.includes("plugin.js")) throw new Error("Goal Lite compilation is missing plugin.js")
@@ -18,9 +17,8 @@ export async function publishBuild(directory) {
       await rename(staging, join(builds, buildID))
     } catch (error) {
       if (!["EEXIST", "ENOTEMPTY"].includes(error.code)) throw error
-      // A repeated build must not replace code that a running host already imported.
       for (const [file, content] of contents) {
-        if (await readFile(join(builds, buildID, file), "utf8") !== content) throw new Error("Goal Lite immutable build was modified")
+        if (await readFile(join(builds, buildID, file), "utf8") !== content) throw new Error("Goal Lite immutable build was modified", { cause: error })
       }
     }
     const manifest = join(directory, `.build-${crypto.randomUUID()}.json`)

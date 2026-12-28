@@ -1,4 +1,6 @@
 node_modules/
 dist/
 coverage/
+test-results/
+/.impeccable/
 .DS_Store

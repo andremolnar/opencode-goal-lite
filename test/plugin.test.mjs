@@ -13,9 +13,21 @@ test("the reusable V2 plugin has a project-neutral identity", () => {
 function host(saved = new Map(), implementation = plugin) {
   const tools = new Map()
   const hooks = new Map()
+  const events = []
+  let inspect
   const counters = { reads: 0, writes: 0, calls: 0 }
   const ctx = {
-    location: { project: { canonical: "/no-local-goal-lite-in-this-fixture" } },
+    location: { directory: "/project", project: { id: "project", canonical: "/no-local-goal-lite-in-this-fixture" } },
+    rpc: {
+      register: async (definition, handlers) => {
+        assert.equal(definition.id, "goal-lite")
+        inspect = handlers.inspect
+        return {
+          events: { emit: async (name, data) => { events.push({ name, data }) } },
+          dispose: async () => { inspect = undefined },
+        }
+      },
+    },
     storage: {
       get: async (key) => { counters.reads++; return saved.get(key) },
       set: async (key, value) => { counters.writes++; saved.set(key, structuredClone(value)) },
@@ -31,21 +43,19 @@ function host(saved = new Map(), implementation = plugin) {
       },
     },
     session: {
+      get: async ({ sessionID }) => ({ id: sessionID, projectID: "project", location: { directory: "/project" } }),
       hook: async (name, callback) => {
         hooks.set(name, callback)
         return { dispose: async () => hooks.delete(name) }
       },
     },
     event: {
-      subscribe({ signal }) {
-        return (async function* () {
-          await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
-        })()
-      },
+      subscribe: () => [],
     },
   }
   return {
-    saved, counters, tools, hooks,
+    saved, counters, tools, hooks, ctx, events,
+    inspect: (sessionID = "ses-v2") => inspect({ sessionID }, { signal: new AbortController().signal }),
     async start() { return implementation.setup(ctx) },
     async call(name, input, sessionID = "ses-v2") {
       counters.calls++
@@ -81,7 +91,7 @@ test("required reviewer gate only accepts completed reviewer calls and carries b
   assert.equal(edited.assessment.reviewGate.blockers.length, 1)
   await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}')
   state = await runtime.call("status", {})
-  assert.equal(state.assessment.reviewGate.verdict, "blocked") // cannot erase prior P1 by omission
+  assert.equal(state.assessment.reviewGate.verdict, "blocked", "Omitting a prior P1 cannot resolve it")
   const reRecorded = await runtime.call("update", { expectedRevision: state.goal.revision, change: { type: "criterion.record", id: "works", evidence: { kind: "file", reference: "new test", summary: "passed" } } })
   assert.equal(reRecorded.assessment.reviewGate.blockers.length, 1)
   await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[{"id":"src/file:12","summary":"Fixed and rechecked","severity":"P1","status":"resolved"}]}')
@@ -101,7 +111,7 @@ test("required reviewer gate only accepts completed reviewer calls and carries b
 test("unknown reviewer, failed call, and malformed or forged goal evidence cannot satisfy the gate", async () => {
   const runtime = host(new Map(), createGoalLitePlugin({ requiredReviewer: "quality-reviewer" }))
   await runtime.start()
-  const created = await runtime.call("start", { objective: "Checked change", criteria: [{ id: "c", text: "Checked" }], constraints: [], tasks: [] })
+  await runtime.call("start", { objective: "Checked change", criteria: [{ id: "c", text: "Checked" }], constraints: [], tasks: [] })
   await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}', "ses-v2", "other-agent")
   assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "missing")
   await runtime.reviewer('GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}', "ses-v2", "quality-reviewer", "error")
@@ -126,7 +136,7 @@ test("unknown reviewer, failed call, and malformed or forged goal evidence canno
 test("a reviewer pass before work or across an in-flight goal update cannot complete the goal", async () => {
   const runtime = host(new Map(), createGoalLitePlugin({ requiredReviewer: "quality-reviewer" }))
   await runtime.start()
-  const created = await runtime.call("start", { objective: "Finish and review", criteria: [{ id: "works", text: "Works" }], constraints: [], tasks: [] })
+  await runtime.call("start", { objective: "Finish and review", criteria: [{ id: "works", text: "Works" }], constraints: [], tasks: [] })
   const pass = 'GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[]}'
   await runtime.reviewer(pass)
   assert.equal((await runtime.call("status", {})).assessment.reviewGate.verdict, "pass")
@@ -217,7 +227,6 @@ test("V2 adapter persists, serializes concurrent writes, rehydrates after simula
 
   const second = host(state)
   const dispose = await second.start()
-  // Automatic or manual compaction discards the transcript, not plugin storage.
   const afterCompaction = await second.context()
   assert.equal(afterCompaction.length, 1)
   assert.match(afterCompaction[0].text, /tools.goal.status/)
@@ -232,7 +241,7 @@ test("V2 adapter persists, serializes concurrent writes, rehydrates after simula
   assert.deepEqual(restored.assessment.missingCriteria, ["works"])
   assert.deepEqual(restored.assessment.unreviewedConstraints, ["no-rerun"])
   assert.equal(second.counters.writes, 0)
-  assert.equal(second.counters.calls, 2) // no hidden verifier calls
+  assert.equal(second.counters.calls, 2, "No hidden verifier calls")
   await assert.rejects(second.call("finish", { expectedRevision: 2, summary: "Not yet" }), /not ready/)
   const recorded = await second.call("update", { expectedRevision: 2, change: { type: "criterion.record", id: "works", evidence: { kind: "review", reference: "host test", summary: "state restored" } } })
   assert.equal(recorded.goal.criteria[0].evidence.recordedAt > 0, true)
@@ -257,6 +266,98 @@ test("large plans keep the per-turn reminder bounded", async () => {
   assert.doesNotMatch(note.text, /step-99/)
 })
 
+test("Code Mode describes valid change variants and validates citation fields before execution", async () => {
+  const runtime = host()
+  const dispose = await runtime.start()
+  const { input, options } = runtime.tools.get("update")
+  assert.equal(options.codemode, true)
+  const schema = input["~standard"]
+  const changes = schema.jsonSchema.input({ target: "draft-2020-12" }).properties.change.oneOf
+  const operation = name => changes.find(item => item.properties.type.const === name)
+  const citation = operation("criterion.record").properties.evidence
+  assert.deepEqual(citation.required, ["kind", "reference", "summary"])
+  assert.equal(citation.properties.recordedAt, undefined)
+  assert.ok(operation("task.status").properties.status.enum.includes("blocked"))
+  assert.ok(operation("policy.set").properties.adrs)
+  const change = { type: "criterion.record", id: "c", evidence: { kind: "file", reference: "test/panel.test.mjs" } }
+  assert.ok((await schema.validate({ expectedRevision: 1, change })).issues)
+  change.evidence.summary = "Checked keyboard navigation"
+  assert.equal((await schema.validate({ expectedRevision: 1, change })).issues, undefined)
+  assert.equal(runtime.counters.writes, 0)
+  await dispose()
+})
+
+test("inspection checks session access before storage and returns only scoped, decoded state", async () => {
+  const runtime = host()
+  const close = await runtime.start()
+  assert.deepEqual(await runtime.inspect(), { sessionID: "ses-v2", state: "empty" })
+  await runtime.call("start", { objective: "A", criteria: [{ id: "c", text: "Checked" }] })
+  assert.deepEqual(runtime.events, [{ name: "changed", data: { sessionID: "ses-v2" } }])
+  const stored = runtime.saved.get("sessions/ses-v2/goal")
+  stored.transcript = "private"
+  stored.criteria[0].output = "private"
+  const snapshot = await runtime.inspect()
+  assert.equal(snapshot.goal.objective, "A")
+  assert.equal(snapshot.assessment.reviewGate, undefined)
+  assert.doesNotMatch(JSON.stringify(snapshot), /private/)
+  assert.equal((await runtime.inspect("other")).state, "empty")
+  runtime.saved.set("sessions/other/goal", stored)
+  assert.deepEqual(await runtime.inspect("other"), { sessionID: "other", state: "unreadable" })
+  const reads = runtime.counters.reads
+  const info = await runtime.ctx.session.get({ sessionID: "ses-v2" })
+  for (const session of [{ ...info, id: "other" }, { ...info, projectID: "other" }, { ...info, location: { directory: "/other" } }, null]) {
+    runtime.ctx.session.get = async () => {
+      if (!session) throw new Error("Private session detail")
+      return session
+    }
+    assert.deepEqual(await runtime.inspect(), { sessionID: "ses-v2", state: "unavailable" })
+  }
+  assert.equal(runtime.counters.reads, reads)
+  assert.equal(runtime.counters.writes, 1)
+  await close()
+  assert.throws(() => runtime.inspect())
+})
+
+test("live inspections distinguish an objective edit from reopening the same completed goal", async () => {
+  const runtime = host()
+  const close = await runtime.start()
+  await runtime.call("start", {
+    objective: "A", criteria: [{ id: "c", text: "Checked" }],
+    tasks: [{ id: "t", text: "Build" }], constraints: [{ id: "s", text: "Local" }],
+  })
+  const revision = async () => (await runtime.inspect()).goal.revision
+  const update = async change => runtime.call("update", { expectedRevision: await revision(), change })
+  const prepare = async () => {
+    await update({ type: "task.status", id: "t", status: "done" })
+    await update({ type: "criterion.record", id: "c", evidence: { kind: "manual", reference: "Browser", summary: "Passed on commit A" } })
+    await update({ type: "constraint.review", id: "s", note: "Local" })
+  }
+  await prepare()
+  await update({ type: "goal.pause" })
+  assert.equal((await runtime.inspect()).assessment.completionState, "paused")
+  await update({ type: "goal.resume" })
+  await update({ type: "objective.set", text: "B" })
+  const reset = await runtime.inspect()
+  assert.equal(reset.goal.tasks[0].status, "todo")
+  assert.equal(reset.goal.criteria[0].evidence, undefined)
+  assert.equal(reset.goal.constraints[0].review, undefined)
+  await prepare()
+  await runtime.call("finish", { expectedRevision: await revision(), summary: "First completion", prHandoff: "pending" })
+  const complete = await runtime.inspect()
+  assert.equal(complete.assessment.completionState, "complete")
+  assert.match(complete.goal.completion.summary, /PR handoff pending/)
+  await runtime.call("reopen", { expectedRevision: await revision(), reason: "Missing test" })
+  const reopened = await runtime.inspect()
+  assert.equal(reopened.goal.status, "active")
+  assert.equal(reopened.goal.tasks[0].status, "done")
+  assert.equal(reopened.goal.completionHistory[0].reason, "Missing test")
+  assert.deepEqual(reopened.goal.completionHistory[0].completion, complete.goal.completion)
+  assert.deepEqual(reopened.assessment.missingCriteria, ["c"])
+  assert.deepEqual(reopened.assessment.unreviewedConstraints, ["s"])
+  assert.equal(runtime.events.length, runtime.counters.writes)
+  await close()
+})
+
 test("stored state rejects corruption and cannot silently overwrite a session goal", async () => {
   const memory = new Map()
   const runtime = host(memory)
@@ -268,6 +369,11 @@ test("stored state rejects corruption and cannot silently overwrite a session go
   const wrongSession = structuredClone(memory.get(key))
   wrongSession.sessionID = "other"
   assert.throws(() => decodeState(wrongSession, "ses-v2"), /mismatched/)
+  for (const field of ["tasks", "constraints", "removedTasks"]) {
+    const partial = structuredClone(memory.get(key))
+    delete partial[field]
+    assert.throws(() => decodeState(partial, "ses-v2"))
+  }
   memory.set(key, { ...memory.get(key), schemaVersion: 22 })
   await assert.rejects(runtime.call("status", {}), /Incompatible/)
   await assert.rejects(runtime.context(), /Incompatible/)
@@ -293,7 +399,7 @@ test("stored completion history is validated without breaking legacy completed g
   let state = await runtime.call("start", { objective: "Small goal", criteria: [{ id: "done", text: "Done" }], constraints: [], tasks: [] })
   state = await runtime.call("update", { expectedRevision: state.goal.revision, change: { type: "criterion.record", id: "done", evidence: { kind: "manual", reference: "check", summary: "done" } } })
   state = await runtime.call("finish", { expectedRevision: state.goal.revision, summary: "Completed" })
-  assert.equal(state.goal.completionHistory, undefined) // pre-reopen schema remains compatible
+  assert.equal(state.goal.completionHistory, undefined, "Legacy goals need no history")
   const key = [...memory.keys()][0]
   const reopened = await runtime.call("reopen", { expectedRevision: state.goal.revision, reason: "Missed detail" })
   assert.equal(reopened.goal.completionHistory.length, 1)
@@ -315,8 +421,6 @@ test("contrasting project references survive compaction and restart without embe
     { session: "harbor", adrs: ["architecture/records.md"], review: ["process/pull-requests.md", "process/review-checklist.md"] },
   ]
   for (const project of projects) {
-    // These fixtures disagree on both location and review policy. Discovery belongs to the agent,
-    // while the plugin stores opaque, project-scoped pointers and never interprets either rule.
     for (const path of [...project.adrs, ...project.review]) {
       const source = await readFile(new URL(`./fixtures/${project.session}/${path}`, import.meta.url), "utf8")
       assert.ok(source.length > 0)

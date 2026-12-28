@@ -4,7 +4,6 @@ import { join } from "node:path"
 const manifest = new URL("./dist/build.json", import.meta.url)
 const installed = new URL("./node_modules/@opencode/plugin/package.json", import.meta.url)
 
-// Stable global entry. Only the build command publishes code; setup never installs or builds.
 export default {
   id: "goal-lite",
   async setup(ctx) {
@@ -16,7 +15,7 @@ export default {
       try {
         const saved = JSON.parse(readFileSync(manifest, "utf8"))
         if (saved.version === 1 && typeof saved.buildID === "string" && /^[0-9a-f]{64}$/.test(saved.buildID)) buildID = saved.buildID
-      } catch { /* A partial build exposes a diagnostic, never an older implementation. */ }
+      } catch { buildID = undefined }
     }
     const built = buildID && new URL(`./dist/builds/${buildID}/plugin.js`, import.meta.url)
     if (built && existsSync(built)) {

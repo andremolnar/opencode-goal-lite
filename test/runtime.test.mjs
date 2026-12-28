@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
-import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { cp, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -14,7 +14,9 @@ const BLOCKED = 'GOAL_LITE_REVIEW_JSON: {"verdict":"blocked","findings":[{"id":"
 const RESOLVED = 'GOAL_LITE_REVIEW_JSON: {"verdict":"pass","findings":[{"id":"fixture-defect","summary":"Rechecked fix","severity":"P1","status":"resolved"}]}'
 const root = fileURLToPath(new URL("..", import.meta.url))
 
-for (const mode of ["package", "loader"]) test(`OpenCode V2 captures one review and protects reused-reviewer completions (${mode})`, {
+for (const mode of ["package", "loader", "upgrade"]) test(mode === "upgrade"
+  ? "OpenCode V2 retains a goal when upgrading the server-only link to the Desktop package"
+  : `OpenCode V2 captures one review and protects reused-reviewer completions (${mode})`, {
   skip: !process.env.OPENCODE_BIN,
   timeout: 40_000,
 }, async () => {
@@ -89,13 +91,13 @@ for (const mode of ["package", "loader"]) test(`OpenCode V2 captures one review 
       response.end()
     }
   })
-  await new Promise((resolve) => model.listen(0, "127.0.0.1", resolve))
+  await new Promise((resolve) => { model.listen(0, "127.0.0.1", resolve) })
   let server
   let log = ""
   async function waitFor(operation) {
     const deadline = Date.now() + 10_000
     while (Date.now() < deadline) {
-      try { const value = await operation(); if (value) return value } catch {}
+      try { const value = await operation(); if (value) return value } catch (error) { if (error.code !== "ENOENT") throw error }
       if (server?.exitCode !== null && server?.exitCode !== undefined) throw new Error(`Fixture server exited: ${log.slice(-4000)}`)
       await delay(25)
     }
@@ -111,13 +113,16 @@ for (const mode of ["package", "loader"]) test(`OpenCode V2 captures one review 
     const packageDirectory = join(fixture, "goal-lite")
     const dist = join(packageDirectory, "dist")
     const loaderFile = join(packageDirectory, "loader.js")
-    if (mode === "loader") {
+    if (mode !== "package") {
       await mkdir(dist, { recursive: true })
       await symlink(join(root, "node_modules"), join(packageDirectory, "node_modules"))
-      await writeFile(join(packageDirectory, "package.json"), '{"type":"module"}')
-      for (const name of ["plugin", "core", "codec", "store", "review", "reviewer"]) {
+      const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
+      await writeFile(join(packageDirectory, "package.json"), JSON.stringify({ ...manifest, exports: { ".": "./dist/plugin.js" } }))
+      for (const name of ["plugin", "core", "codec", "schema", "rpc", "store", "review", "reviewer"]) {
         await cp(join(root, "dist", `${name}.js`), join(dist, `${name}.js`))
       }
+    }
+    if (mode === "loader") {
       const core = await readFile(join(dist, "core.js"), "utf8")
       await writeFile(join(dist, "core.js"), core.replace('completionState,', 'completionState: "old-build",'))
       const capture = await readFile(join(dist, "reviewer.js"), "utf8")
@@ -126,13 +131,18 @@ for (const mode of ["package", "loader"]) test(`OpenCode V2 captures one review 
       oldBuildID = await publishBuild(dist)
       await cp(new URL("../loader.js", import.meta.url), loaderFile)
     }
+    const config = join(fixture, "config", "opencode")
+    const oldLink = join(config, "plugins", "goal-lite.js")
+    if (mode === "upgrade") {
+      await mkdir(join(config, "plugins"), { recursive: true })
+      await symlink(join(dist, "plugin.js"), oldLink)
+    }
     const pluginDirectory = join(fixture, "plugin")
     await mkdir(pluginDirectory)
     const pluginFile = join(pluginDirectory, "index.ts")
     const plugin = `
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { writeFile } from "node:fs/promises"
-import { createGoalLitePlugin } from ${JSON.stringify(new URL("../dist/plugin.js", import.meta.url).href)}
 export default Plugin.define({
   id: "goal-lite.runtime",
   async setup(ctx) {
@@ -141,8 +151,8 @@ export default Plugin.define({
       info: { ...Provider.Info.empty(providerID), activation: "enabled", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: ${JSON.stringify(`http://127.0.0.1:${model.address().port}/v1`)}, apiKey: "fixture-only" } },
       models: ["fixture-parent", "fixture-reviewer", "fixture-worker"].map((id) => Model.Info.default(providerID, Model.ID.make(id))),
     }))
-    const cleanup = ${mode === "package"
-      ? 'await createGoalLitePlugin({ requiredReviewer: "reviewer" }).setup(ctx)'
+    const cleanup = ${mode !== "loader"
+      ? 'undefined'
       : `await (await import(${JSON.stringify(pathToFileURL(loaderFile).href)})).default.setup({ ...ctx, options: { requiredReviewer: "reviewer" } })`}
     await ctx.session.hook("title", (event) => { event.result = "Goal Lite fixture" })
     await ctx.command.transform((editor) => editor.add({
@@ -199,7 +209,7 @@ export default Plugin.define({
     await writeFile(pluginFile, plugin)
     await writeFile(join(fixture, "opencode.json"), JSON.stringify({
       $schema: "https://opencode.ai/config.json",
-      plugins: [pluginDirectory],
+      plugins: mode === "package" ? [{ package: root, options: { requiredReviewer: "reviewer" } }, pluginDirectory] : [pluginDirectory],
       model: "fixture/fixture-parent",
       agents: {
         reviewer: { mode: "subagent", model: "fixture/fixture-reviewer", system: "Return the fixture report." },
@@ -213,7 +223,7 @@ export default Plugin.define({
       cwd: fixture,
       env: {
         PATH: process.env.PATH, HOME: fixture, TMPDIR: tmpdir(),
-        OPENCODE_CONFIG_DIR: join(fixture, "config", "opencode"),
+        OPENCODE_CONFIG_DIR: config,
         OPENCODE_PASSWORD: "fixture-only", OPENCODE_SERVER_PASSWORD: "fixture-only",
         XDG_CONFIG_HOME: join(fixture, "config"), XDG_DATA_HOME: join(fixture, "data"),
         XDG_CACHE_HOME: join(fixture, "cache"), XDG_STATE_HOME: join(fixture, "state"),
@@ -238,9 +248,65 @@ export default Plugin.define({
     assert.match(info.version, /^2\.(?:[3-9]|[1-9]\d+)\./)
     const session = await request("/api/session", { location: { directory: fixture }, model: { providerID: "fixture", id: "fixture-parent" } })
     const sessionID = session.data.id
-    await request(`/api/plugin?location%5Bdirectory%5D=${encodeURIComponent(fixture)}`)
+    const inspect = async () => (await request(`/api/rpc/goal-lite/inspect?location%5Bdirectory%5D=${encodeURIComponent(fixture)}`, { input: { sessionID } })).output
+    const location = `location%5Bdirectory%5D=${encodeURIComponent(fixture)}`
+    await request(`/api/plugin?${location}`)
     await waitFor(async () => Number(await readFile(join(fixture, "generation.json"), "utf8")) === 1)
     const command = (text) => request(`/api/session/${sessionID}/command`, { name: "fixture", text })
+    if (mode === "upgrade") {
+      await command("probe")
+      const before = JSON.parse(await readFile(join(fixture, "probe.json"), "utf8"))
+      assert.equal(before.runtime.buildID, "unidentified")
+      await cp(join(root, "src/gui"), join(packageDirectory, "src/gui"), { recursive: true })
+      await cp(join(root, "loader.js"), loaderFile)
+      const buildID = await publishBuild(dist)
+      await cp(join(root, "package.json"), join(packageDirectory, "package.json"))
+      await symlink(packageDirectory, join(config, "goal-lite"))
+      await unlink(oldLink)
+      await writeFile(join(config, "opencode.json"), JSON.stringify({ plugins: ["./goal-lite"] }))
+      await waitFor(async () => {
+        const registry = await request(`/api/plugin?${location}`)
+        return registry.data.some(entry => entry.id === "goal-lite" && entry.features.gui && entry.state.status === "active")
+      })
+      await command("upgraded")
+      const after = JSON.parse(await readFile(join(fixture, "upgraded.json"), "utf8"))
+      assert.deepEqual(after.goal, before.goal)
+      assert.equal((await inspect()).goal.objective, "Verify loaded build")
+      assert.equal(after.runtime.buildID, buildID)
+      const gui = await request(`/api/plugin/gui?${location}&id=goal-lite&include=files`)
+      assert.ok(gui.data.files.some(file => file.path === "panel.ts"))
+      assert.equal(modelRequests, 0)
+      return
+    }
+    if (mode === "package") {
+      const entries = await waitFor(async () => {
+        const registry = await request(`/api/plugin?${location}`)
+        const matching = registry.data.filter(entry => entry.id === "goal-lite")
+        return matching.length > 0 && matching
+      })
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].state.status, "active")
+      assert.ok(entries[0].features.server && entries[0].features.gui)
+      const { data } = await request(`/api/plugin/gui?${location}&id=goal-lite&include=files`)
+      assert.equal(data.files.find(file => file.path === "init.ts")?.content, await readFile(join(root, "src/gui/init.ts"), "utf8"))
+    }
+    assert.deepEqual(await inspect(), { sessionID, state: "empty" })
+    const events = await fetch(`${url}/api/event`, { headers, signal: AbortSignal.timeout(10000) })
+    assert.ok(events.ok)
+    async function firstChange() {
+      let buffer = ""
+      for await (const chunk of events.body.pipeThrough(new TextDecoderStream())) {
+        buffer += chunk
+        const lines = buffer.split("\n")
+        buffer = lines.pop()
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue
+          const event = JSON.parse(line.slice(5))
+          if (event.type === "rpc.goal-lite.changed") return event
+        }
+      }
+      assert.fail("Event stream closed without a change")
+    }
     if (mode === "loader") {
       await command("probe")
       const before = JSON.parse(await readFile(join(fixture, "probe.json"), "utf8"))
@@ -262,12 +328,22 @@ export default Plugin.define({
     } else {
       await command("prepare")
     }
+    const change = await firstChange()
+    assert.deepEqual(change.data, { sessionID })
+    assert.equal(change.location.directory, fixture)
     await deadline(started)
     await request(`/api/experimental/session/${sessionID}/wait`, {})
     await command("pending")
     const pending = JSON.parse(await readFile(join(fixture, "pending.json"), "utf8"))
+    if (mode === "package") {
+      const manifest = JSON.parse(await readFile(join(root, "dist/build.json"), "utf8"))
+      assert.equal(pending.runtime.buildID, manifest.buildID)
+    }
     assert.equal(pending.assessment.readyForCompletion, false)
     assert.equal(pending.assessment.completionState, "awaiting-review")
+    const snapshot = await inspect()
+    assert.equal(snapshot.assessment.reviewGate.pending.recovery, "wait")
+    assert.equal(snapshot.goal.revision, pending.goal.revision)
     const assertProtected = async (phase) => {
       await command(`bookkeeping-${phase}`)
       const result = JSON.parse(await readFile(join(fixture, `bookkeeping-${phase}.json`), "utf8"))
@@ -281,7 +357,6 @@ export default Plugin.define({
     await waitFor(async () => Number(await readFile(join(fixture, "generation.json"), "utf8")) > initialGeneration)
     await assertProtected("reloaded")
     releaseReview()
-    // The completion event and parent resumption use the real host, not a simulated hook callback.
     await deadline(reported)
     await request(`/api/experimental/session/${sessionID}/wait`, {})
     await command("completed")
@@ -293,6 +368,7 @@ export default Plugin.define({
     assert.equal(first.goal.status, "complete")
     assert.equal(first.assessment.completionState, "complete")
     assert.equal(first.goal.review.reviewer, "reviewer")
+    assert.match((await inspect()).goal.completion.summary, /PR handoff pending/)
     assert.equal(reviewerRequests, 1, "Completion must not need a redundant review")
     await command("reopen")
 
@@ -332,19 +408,19 @@ export default Plugin.define({
     try {
       const diagnostics = await readFile(join(fixture, "data", "opencode", "log", "opencode.log"), "utf8")
       error.message += "\n" + diagnostics.split("\n").filter((line) => /level=(WARN|ERROR)|failed to load|invalid/i.test(line)).slice(-10).join("\n")
-    } catch {}
+    } catch { error.message += "\nNo fixture diagnostics available." }
     throw error
   } finally {
     releaseReview()
     releasePartial()
     releaseWorker()
     if (server && server.exitCode === null) {
-      const exited = new Promise((resolve) => server.once("exit", resolve))
+      const exited = new Promise((resolve) => { server.once("exit", resolve) })
       server.kill("SIGTERM")
       await exited
     }
     model.closeAllConnections()
-    await new Promise((resolve) => model.close(resolve))
+    await new Promise((resolve) => { model.close(resolve) })
     await rm(fixture, { recursive: true, force: true })
   }
 })
