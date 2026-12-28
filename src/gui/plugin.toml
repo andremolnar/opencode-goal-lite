@@ -1,0 +1,8 @@
+#:schema ../../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "goal-lite"
+name = "Goal Lite"
+version = "0.1.2"
+contract = "1.22"
+entry = "init.ts"
+description = "Inspect the current session’s goal, evidence and review history."
+capabilities = ["server-rpc"]

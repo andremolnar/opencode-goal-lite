@@ -1,70 +1,82 @@
 # Goal Lite for OpenCode V2
 
-Goal Lite is an **OpenCode V2 plugin** that helps an agent work toward one goal per session. Use `/goal` to start a goal or continue the goal already active in that session. The plugin stores the goal and tracks recorded progress. The agent does the work with its normal tools.
+Goal Lite is an **OpenCode V2 plugin** that tracks one goal per session. Use `/goal` to start or continue work. In Desktop, select **Goal** to [inspect the saved progress beside the conversation](#inspect-a-goal-in-desktop). The agent does the work with its normal tools.
 
 ## Install (from source)
 
-You need OpenCode V2, Node.js 24, npm, and Git. Install Goal Lite from a checkout, **not from npm**. Clone the repository, build the plugin, and link these files into your global OpenCode directory:
+Use OpenCode 2.6.6, Node.js 24, npm and Git. For a new installation, build the checkout and link the skill and command into your global OpenCode directory. For an existing installation, [upgrade in place](#upgrade-or-reload).
 
 ```sh
 git clone https://github.com/andremolnar/opencode-goal-lite.git
 cd opencode-goal-lite
 npm ci --ignore-scripts
 npm run build
-mkdir -p "$HOME/.config/opencode/plugins" "$HOME/.config/opencode/skills" "$HOME/.config/opencode/commands"
+mkdir -p "$HOME/.config/opencode/skills" "$HOME/.config/opencode/commands"
 (
-for target in "$HOME/.config/opencode/plugins/goal-lite.js" "$HOME/.config/opencode/skills/goal-crafting" "$HOME/.config/opencode/commands/goal.md"; do
+for target in "$HOME/.config/opencode/skills/goal-crafting" "$HOME/.config/opencode/commands/goal.md"; do
   if [ -e "$target" ] || [ -L "$target" ]; then
     printf 'Already exists: %s\n' "$target" >&2
     exit 1
   fi
 done
-ln -s "$PWD/loader.js" "$HOME/.config/opencode/plugins/goal-lite.js"
 ln -s "$PWD/.opencode/skills/goal-crafting" "$HOME/.config/opencode/skills/goal-crafting"
 ln -s "$PWD/.opencode/commands/goal.md" "$HOME/.config/opencode/commands/goal.md"
 )
+pwd
 ```
 
-The link step stops if any destination already exists. Check an existing installation before you change it; do not overwrite it. Keep this checkout because the links point to files inside it. Rebuild the plugin in this checkout after you update it. The plugin is not installed or built at startup.
+The link step stops if either destination exists. Inspect existing links before changing them. Both links are needed for `/goal`.
 
-If OpenCode does not find the new files, use `/reload`. Run `opencode plugin list` to check that `goal-lite` loaded. Then start a new session in a project and try `/goal <desired outcome>`. You need the skill and command links to use `/goal`; the plugin link alone does not add the command.
+### Enable the Desktop panel
 
-To uninstall, first verify that the three links point to this checkout. Then remove only those links. OpenCode V2 plugin storage manages goal state; removing the links does not erase it. Do not delete this checkout or its build output while the links are in use.
+Add the absolute **checkout directory** printed by `pwd` to `plugins` in `~/.config/opencode/opencode.json` or `opencode.jsonc`. Keep your other settings and plugins. OpenCode discovers both the server loader and Desktop panel through the package exports.
 
-### Build and reload an existing installation
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/absolute/path/to/opencode-goal-lite"]
+}
+```
 
-The global plugin link now targets `loader.js`, not `dist/plugin.js`. For an older installation, verify that the existing plugin link points to this checkout's `dist/plugin.js`. Replace only that verified symlink with one pointing to this checkout's `loader.js`. Do not overwrite a regular file or another checkout's link. The plugin ID remains `goal-lite`, so this change does not reset its stored goals.
+Use `/reload` if needed. Run `opencode plugin list` to check that `goal-lite` loaded. In Desktop, check **Settings → Extensions → Plugins**, enable Goal Lite and approve `server-rpc` when prompted. Open a session and select **Goal** in the title bar or **Goal Lite: Open panel** in the command palette.
+
+For a server-only installation, you can instead link this checkout's `loader.js` to `~/.config/opencode/plugins/goal-lite.js`. A single JavaScript file exposes only the server. Use one registration per workspace.
+
+### Upgrade or reload
+
+1. In the existing checkout, run `npm ci --ignore-scripts` and `npm run build`. Keep the checkout and build output in place.
+2. For Desktop, inspect `~/.config/opencode/plugins/goal-lite.js` with `ls -l`. Remove that symlink **only** if it points to this checkout's `dist/plugin.js` or `loader.js`. Leave regular files, other installations, the skill and the command alone. [Register the directory](#enable-the-desktop-panel) once, preserving any reviewer options. The plugin ID remains `goal-lite`, so stored goals stay in place.
+3. Use `/reload` and open a session with a known goal. Compare the objective and recorded progress. If you use the server alone, point the verified old symlink at `loader.js` and reload.
+
+**If only the server loads after upgrading:** OpenCode 2.6.6 can retain the earlier package exports for the checkout path. Run `opencode api get '/api/plugin/gui?id=goal-lite'` to check discovery. If the manifest is missing, give the checkout a fresh path. From the checkout, first check that `~/.config/opencode/goal-lite` is unused, then run `ln -s "$PWD" "$HOME/.config/opencode/goal-lite"`. In the global `plugins` list, replace the checkout path with `"./goal-lite"` and check discovery again. This directory link exposes both parts and lets the service stay running.
+
+To uninstall, remove this checkout's plugin entry, its verified directory or server link if present, and its two verified skill and command links. OpenCode manages goal storage separately. Removing the registration and links leaves saved goals intact.
 
 Run `npm run build` after updating the checkout. The build publishes a complete, immutable module graph under `dist/builds/<buildID>/` and atomically selects it in `dist/build.json`. The stable loader imports that versioned path. Reloading a fixed entry URL, or changing only the entry's query string, can retain old transitive modules in a warm host.
 
-For an already loaded installation, touch the linked `loader.js` or use `/reload` after building. No shared-service restart is needed. On a subsequent tool turn, check `tools.goal.status`: require all five goal tools, no setup diagnostic, and a `runtime.buildID` matching `dist/build.json`. Check `runtime.hostVersion` too. Missing runtime fields or a mismatched build ID do not establish readiness. Existing goals and recorded work must remain intact.
+On a subsequent tool turn, check `tools.goal.status`: require all five goal tools, no setup diagnostic, and a `runtime.buildID` matching `dist/build.json`. Check `runtime.hostVersion` too. A missing or mismatched build ID can indicate an old installation. Status can recover a delivered review; use the panel for read-only inspection.
 
 The loader never installs or builds at startup. An absent or incomplete versioned build exposes a setup diagnostic instead of silently loading an older implementation. The package's direct `dist/plugin.js` factory remains available for integrations; a custom loader must select a versioned graph if it needs cache-safe reloads.
 
 ## OpenCode 2.x compatibility
 
-Goal Lite 0.1.2 builds against `@opencode/plugin` 2.3.0. It handles OpenCode 2.3 background reviewer launches and OpenCode 2.4 completion notices. The older foreground-result path remains covered by unit tests; that does not establish live-host compatibility with older releases.
+The current checkout builds against `@opencode/plugin` 2.6.6. The native panel uses OpenCode's experimental GUI contract 1.22. The [isolated server tests](#develop-and-limits) passed on OpenCode 2.6.6, including package discovery, session inspection, change notifications and a server-only upgrade.
 
-Release validation passed the isolated integration test on OpenCode 2.4.1. Unit tests also cover the 2.3 notification format.
-
-The unreleased receipt-recovery port passed both isolated integration cases on OpenCode 2.4.3, including the real global loader's warm-host upgrade. This does not establish the build active during the historical CreativeXHub failure.
-
-Compatibility with later OpenCode 2.x releases is not automatic. After a host upgrade, run the isolated integration test described in [Develop and limits](#develop-and-limits). Goal Lite has no OpenCode V1 entrypoint.
+Unit tests cover earlier foreground results, 2.3 background launches and 2.4 completion notices. Those tests do not establish host compatibility for this build on other versions. Rerun the integration tests after a host upgrade. Goal Lite has no OpenCode V1 entrypoint.
 
 ### Dependency overrides
 
-The root `package.json` overrides four vulnerable transitive dependencies instead of accepting the SDK's pinned versions:
+The checkout pins three transitive dependencies for security updates:
 
-| Package       | Override  |
-| ------------- | --------- |
-| `cross-spawn` | `7.1.0`   |
-| `glob`        | `14.0.7`  |
-| `minimatch`   | `11.0.10` |
-| `tar`         | `8.0.5`   |
+| Package     | Override  |
+| ----------- | --------- |
+| `glob`      | `14.0.9`  |
+| `minimatch` | `11.0.21` |
+| `tar`       | `8.1.12`  |
 
 These overrides apply to the npm installation in this checkout. They do not change dependencies bundled into the OpenCode executable. npm ignores a dependency's overrides when another project installs that dependency; this is one reason the supported installation uses a source checkout.
 
-These are version overrides, not an SDK compatibility patch. In particular, tar 8 replaces the streaming extraction API used by the SDK's internal `pacote` installer. Goal Lite does not call that installer. Users who call it must manage its compatibility separately; the overrides do not make it tar-8-compatible. No dependency is vendored or bundled by this change.
+The SDK now resolves a patched `cross-spawn` without an override. The tar 8 override replaces the streaming extraction API used by the SDK's internal `pacote` installer. Goal Lite does not call that installer. Users of the installer must manage its compatibility separately.
 
 Review these pins when updating the SDK. Remove them only when the dependency tree resolves patched versions without them. Use `npm audit` to check current advisories.
 
@@ -80,6 +92,23 @@ For example, in an OpenCode session in your own project:
 ```text
 /goal Add input validation to the signup form and tests for invalid submissions
 ```
+
+## Inspect a goal in Desktop
+
+Select **Goal** while a session is open. The panel shows the objective, completion state, goal revision and count of criteria with evidence. It follows saves in that session and clears the previous view when you switch sessions. **Refresh goal** reads the same saved state on demand.
+
+- **Criteria:** Select an outcome to see the citation, summary and recording time. Use **Enter** on a focused criterion or file reference and **Escape** to go back. The reference view groups all criteria that cite that exact path. **Open in workspace** checks current access and opens the current file in a separate tab.
+- **Tasks:** Check required and optional work and the recorded reasons for blocked, cancelled or removed tasks. Goal Lite keeps only the ID, reason and removal time for a removed task.
+- **Review:** Inspect goal-wide findings, the configured reviewer's status, constraint notes and saved policy links. If capture fails, the panel shows the reason and the recovery step. Wait, retry capture or request another reviewer from the conversation as directed.
+- **History:** Check completion summaries, previous review records and reopening reasons. A completed goal can still have a pending PR handoff. Approval and merge are separate decisions.
+
+Goal Lite stores **one current evidence record per criterion**. To link a file or test, record `kind: "file"` and a single project-relative `reference` such as `test/panel.test.mjs`. Absolute paths, traversal, URLs and line suffixes stay plain text. The panel never guesses links from commands or prose. A cited command gives no verified test result. Goal Lite has no structured test result or Git commit field. An observation recorded on commit A remains the original observation when the workspace changes to B.
+
+Changing the objective resets tasks to **To do** and clears evidence and constraint reviews. Reopening a completed goal retains task progress and saves the prior completion, its review and the reopening reason. The panel shows the new gaps. It cannot reconstruct earlier edits or overwritten citations.
+
+**No goal in this session** means the read succeeded and no goal was saved. **Goal Lite unavailable** means the session or server plugin could not be reached or accessed. **Saved goal unreadable** means the stored state could not be read or validated. Check the connection, plugin version and [project precedence](#project-precedence) before retrying.
+
+The panel uses a session-scoped [plugin RPC](https://opencode.ai/docs/build/plugins/rpc) to read saved state and apply the same readiness rules as the agent. Each save sends a change event containing only the session ID. Inspection never calls `goal.status`, captures a receipt, starts a model, launches a reviewer or runs a command. The response excludes transcripts, raw tool output and reviewer invocation identifiers.
 
 ## Use
 
@@ -101,7 +130,7 @@ The context hook adds only bounded metadata to ordinary agent-loop requests. Aft
 
 ## Optional reviewer gate
 
-By default, the global plugin has **no universal reviewer requirement**. A project-local loader can require one with `createGoalLitePlugin({ requiredReviewer: "reviewer-agent-id" })`. Before `finish`, that reviewer must complete its review. The host observes the reviewer invocation and completion; an agent-written review note is not a substitute.
+Review is optional by default. To require a reviewer in a project's `plugins` configuration, use `{ "package": "/absolute/path/to/opencode-goal-lite", "options": { "requiredReviewer": "reviewer-agent-id" } }` as the registration. A custom loader can also use `createGoalLitePlugin({ requiredReviewer: "reviewer-agent-id" })`. Before `finish`, that reviewer must complete its review. The host observes the reviewer invocation and completion; an agent-written review note is not a substitute.
 
 OpenCode 2.3 returns a background handle when `subagent` launches. Goal Lite closes any earlier passing gate before the call runs. It then correlates the host's completion notification with the parent session, child session, reviewer, and saved goal revision. It reads the completed child's actual assistant output, not the launch message or parent-authored text. Partial reports with outstanding background work cannot pass. Wait for OpenCode's automatic report; do not poll the reviewer.
 
@@ -133,11 +162,11 @@ Each plugin storage scope supports up to 128 pending reviewer sessions. Session 
 
 ## Project precedence
 
-OpenCode loads the linked JavaScript file as a global plugin. It also discovers the linked global skill and command. If a project has `.opencode/plugins/goal-lite.js` or `.ts`, the global plugin does not register tools or a context hook there. A project skill or command with the same ID also takes precedence over its global counterpart. Do not remove a project's local loader to activate the global plugin; existing goals may use a different storage ID.
+If a project has `.opencode/plugins/goal-lite.js` or `.ts`, the global plugin defers to that loader. The panel needs the `goal-lite.inspect` RPC in that workspace. Check the local loader if the panel reports that Goal Lite is unavailable. Keep the project's loader in place because existing goals may use a different storage ID. A project skill or command with the same ID also takes precedence over its global counterpart.
 
 ## Develop and limits
 
-Contributors can run the same checks used by CI. The repository also runs staged formatting, type checking, and tests before a commit.
+`npm run check` runs strict TypeScript and type-aware ESLint for the server and [native GUI](https://opencode.ai/docs/build/plugins/gui) with zero warnings allowed. CI and the pre-commit hook both run this check and the tests. The hook also formats staged files. To reproduce CI after a clean install:
 
 ```sh
 npm run format:check
@@ -146,13 +175,18 @@ npm run build
 npm test
 ```
 
-To run the disposable OpenCode V2 integration test after building, set `OPENCODE_BIN` to an OpenCode 2.3 or 2.4 executable:
+The five tools stay available through [Code Mode](https://anoma.ly/notes/codemode/). The same schemas describe and validate the write inputs, including each `goal.update` change type and its fields. The panel uses its own read-only RPC so browsing does not consume model turns.
+
+To exercise the server and Desktop locally after building:
 
 ```sh
 OPENCODE_BIN="$(command -v opencode)" npm run test:runtime
+GOAL_SNAPSHOTS=test-results npm run test:desktop
 ```
 
-The two integration cases use isolated servers, fresh storage and a local fake model endpoint. One loads the package directly. The other exercises the real global loader with an explicitly configured fixture reviewer, upgrades an older capture implementation in a warm host, and checks the new transitive modules, build identity and retained goal. Both cases finish after exactly one passing review, reopen for follow-up checks, reject an older queued notice and a partial pass, and require explicit blocker resolution. Bookkeeping stays protected during review, across reload and after the pass. The tests do not use provider credentials or paid model calls. `npm test` skips these cases unless `OPENCODE_BIN` is set.
+The server tests use isolated installations and a local fake model endpoint. They exercise package discovery, RPC reads, change events, reviewer capture, warm reloads and migration from the old global link while retaining a goal. `npm test` skips the server cases unless `OPENCODE_BIN` is set. No provider credentials or paid model calls are needed.
+
+The separate Desktop test runs the native renderer with synthetic goal data in light and dark themes. It checks navigation, keyboard focus, refresh, history and empty and unreadable states. Set `OPENCODE_DESKTOP` if the executable is outside `/Applications/OpenCode.app/Contents/MacOS/OpenCode`. Omit `GOAL_SNAPSHOTS` to discard the captures. The renderer test replaces the server connection with a fixture; the server tests exercise the real RPC separately.
 
 Tests cover transitions, stale revisions, explicit reopening, repeated completion, and concurrent updates within one process. They also cover native-history and status-only recovery, failed capture stages, immutable builds, global/local precedence, missing invocation boundaries, replay after reload, queued notices from untracked invocations within one parent message, invocation markers, identity checks, partial and failed output, parallel finish rejection, deletion cleanup, capacity recovery, and transport failures. Contrasting project policy fixtures and older foreground reviewer results remain covered by unit tests. An earlier live-host test exercised manual compaction and restart. Pending-review recovery through compaction and automatic overflow compaction have not been tested on a disposable live V2 host.
 

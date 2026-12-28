@@ -18,8 +18,19 @@ function host(saved = new Map()) {
   let clock = Date.now() + 1000
   let writes = 0
   let cleanup
+  let inspect
+  const changes = []
   const ctx = {
     location: { directory, project: { canonical: directory } },
+    rpc: {
+      register: async (_, handlers) => {
+        inspect = handlers.inspect
+        return {
+          events: { emit: async (name, data) => { changes.push({ name, data }) } },
+          dispose: async () => { inspect = undefined },
+        }
+      },
+    },
     storage: {
       get: async (key) => structuredClone(saved.get(key)),
       set: async (key, value) => { writes++; saved.set(key, structuredClone(value)) },
@@ -118,6 +129,8 @@ function host(saved = new Map()) {
   }
   return {
     saved, tools, hooks, children, transcripts, streams, deleted, ctx, call, emit, remember, notification, answer,
+    inspect: () => inspect({ sessionID: "ses_parent" }, { signal: new AbortController().signal }),
+    changes,
     get writes() { return writes },
     async start() { cleanup = await createGoalLitePlugin({ requiredReviewer: "quality-reviewer" }).setup(ctx) },
     async close() { await cleanup?.() },
@@ -502,6 +515,44 @@ for (const variant of ["failure", "cancelled", "malformed", "truncated"]) test(`
   } finally { await runtime.close() }
 })
 
+test("inspecting a delivered report never reads transcripts, reconciles tracking or changes a receipt", async () => {
+  const runtime = host()
+  await runtime.start()
+  try {
+    await runtime.ready()
+    const previous = await runtime.launch()
+    await runtime.complete(previous.childID, BLOCKED)
+    const { childID } = await runtime.launch()
+    runtime.answer(childID, RESOLVED)
+    runtime.remember(runtime.notification(childID, RESOLVED))
+    const before = structuredClone(runtime.saved)
+    const writes = runtime.writes
+    const changes = runtime.changes.length
+    const context = runtime.ctx.session.context
+    let transcriptReads = 0
+    runtime.ctx.session.context = () => { transcriptReads++; throw new Error("Transcript read") }
+    const goal = before.get("sessions/ses_parent/goal")
+    assert.equal(goal.review.callID, previous.callID)
+    assert.equal(before.get("reviewer/pending").entries.length, 1)
+    for (let i = 0; i < 4; i++) {
+      const snapshot = await runtime.inspect()
+      assert.equal(snapshot.goal.revision, goal.revision)
+      assert.equal(snapshot.assessment.reviewGate.pending.recovery, "wait")
+      assert.deepEqual(snapshot.goal.review.blockers, goal.review.blockers)
+      assert.doesNotMatch(JSON.stringify(snapshot), /childID|callID|notificationToken|GOAL_LITE_REVIEW|transcript/)
+    }
+    assert.equal(transcriptReads, 0)
+    assert.equal(runtime.writes, writes)
+    assert.equal(runtime.changes.length, changes)
+    assert.deepEqual(runtime.saved, before)
+    runtime.ctx.session.context = context
+    const status = await runtime.call("status")
+    assert.equal(status.assessment.completionState, "ready")
+    assert.equal((await runtime.inspect()).assessment.reviewGate.verdict, "pass")
+    assert.deepEqual(runtime.changes.at(-1), { name: "changed", data: { sessionID: "ses_parent" } })
+  } finally { await runtime.close() }
+})
+
 test("status recovers a missed native report after reload without another model turn or review", async () => {
   const saved = new Map()
   const first = host(saved)
@@ -512,7 +563,6 @@ test("status recovers a missed native report after reload without another model 
   const event = first.notification(childID, PASS)
   first.remember(event)
   await first.close()
-  // Older versions persisted native correlation without a goal-level status marker.
   delete saved.get("sessions/ses_parent/goal").awaitingReview
   const second = host(saved)
   second.children.set(childID, first.children.get(childID))
@@ -599,11 +649,9 @@ test("a queued untracked completion cannot pass a later partial review in the sa
     const first = await runtime.launch({ messageID })
     runtime.answer(first.childID, PASS)
     const queued = runtime.notification(first.childID, PASS)
-    // The first invocation preceded the goal, so there is no pending-A record.
     await runtime.ready()
     const second = await runtime.launch({ childID: first.childID, messageID })
     await runtime.complete(second.childID, PASS, { tag: "running" })
-    // Native synthetic timestamps record delivery. A's notification arrives after B's partial output.
     queued.created = runtime.notification(second.childID, PASS).created
     await runtime.emit(queued)
     const waiting = await runtime.call("status")
@@ -629,7 +677,6 @@ for (const variant of ["missing", "wrong", "duplicate", "reasoning-only"]) test(
     const marker = `GOAL_LITE_REVIEW_INVOCATION: ${token}`
     const output = variant === "wrong" ? `GOAL_LITE_REVIEW_INVOCATION: ${crypto.randomUUID()}\n${PASS}`
       : variant === "duplicate" ? `${marker}\n${marker}\n${PASS}` : PASS
-    // Bypass the fixture's automatic echo to model an incorrect reviewer response.
     child.notificationToken = undefined
     runtime.answer(childID, output)
     if (variant === "reasoning-only") runtime.transcripts.get(childID).at(-1).content.push({ type: "reasoning", text: marker })
@@ -656,7 +703,6 @@ test("an unbound automatic-round failure cannot discard the pending review", asy
     await runtime.complete(childID, PASS, { outcome: "failed", state: "error" })
     assert.equal((await runtime.call("status")).assessment.readyForCompletion, false)
     assert.equal(runtime.saved.get("reviewer/pending").entries.length, 1)
-    // A completed report binds its output even when the description fell back to the original title.
     await runtime.complete(childID, BLOCKED)
     assert.equal((await runtime.call("status")).assessment.reviewGate.blockers.length, 1)
   } finally { await runtime.close() }
@@ -827,7 +873,6 @@ test("reload reclaims a full index of sessions deleted while the plugin was offl
   for (let index = 0; index < 128; index++) await first.launch()
   assert.equal(saved.get("reviewer/pending").entries.length, 128)
   await first.close()
-  // No old children exist in the restarted host. The stored goal still exists.
   const second = host(saved)
   await second.start()
   try {
@@ -845,7 +890,6 @@ test("a full index reclaims missing sessions before tracking another launch", as
   try {
     await runtime.ready()
     for (let index = 0; index < 128; index++) await runtime.launch()
-    // Simulate a missed deletion event while the subscription remains active.
     for (const childID of runtime.children.keys()) runtime.deleted.add(childID)
     const next = await runtime.launch()
     assert.equal(runtime.saved.get("reviewer/pending").entries.length, 1)

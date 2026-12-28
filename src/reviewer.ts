@@ -1,6 +1,8 @@
 import type { Context } from "@opencode/plugin/promise/plugin"
+import { z } from "zod"
 import { beginReview, recordReview, type GoalState, type ReviewTrackingProblem } from "./core.js"
-import { parseReviewReport, type ReviewReport } from "./review.js"
+import { parseReviewReport, reviewText, type ReviewReport } from "./review.js"
+import { time } from "./schema.js"
 import type { GoalStore } from "./store.js"
 
 interface Checkpoint {
@@ -31,36 +33,38 @@ interface Notice {
 
 const pendingKey = "reviewer/pending"
 const limit = 128
-const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
-const text = (content: unknown): string => typeof content === "string" ? content : Array.isArray(content)
-  ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n\n") : ""
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+const record = (value: unknown) => isRecord(value) ? value : {}
+const identity = z.string().max(256).refine(value => Boolean(value.trim()))
+const savedPending = z.object({
+  version: z.literal(1),
+  entries: z.array(z.object({
+    parentID: identity, childID: identity, callID: identity, goalID: identity, reviewer: identity,
+    revision: time, startedAt: time, previousMessageID: identity.optional(),
+    parentMessageID: identity.optional(),
+    notificationToken: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/).optional(),
+  })).max(limit),
+})
 
-function decodePending(value: unknown): PendingReview[] {
+function decodePending(value: unknown) {
   if (value === undefined) return []
-  const saved = record(value)
-  if (saved.version !== 1 || !Array.isArray(saved.entries) || saved.entries.length > limit) throw new Error("Invalid pending reviewer state")
-  const entries = saved.entries.map((value) => {
-    const entry = record(value)
-    for (const key of ["parentID", "childID", "callID", "goalID", "reviewer"]) {
-      if (typeof entry[key] !== "string" || !entry[key].trim() || entry[key].length > 256) throw new Error("Invalid pending reviewer identity")
-    }
-    for (const key of ["revision", "startedAt"]) {
-      if (!Number.isSafeInteger(entry[key]) || (entry[key] as number) < 0) throw new Error("Invalid pending reviewer checkpoint")
-    }
-    if (entry.previousMessageID !== undefined && (typeof entry.previousMessageID !== "string" || !entry.previousMessageID || entry.previousMessageID.length > 256)) throw new Error("Invalid pending reviewer checkpoint")
-    if (entry.parentMessageID !== undefined && (typeof entry.parentMessageID !== "string" || !entry.parentMessageID || entry.parentMessageID.length > 256)) throw new Error("Invalid pending reviewer invocation boundary")
-    if (entry.notificationToken !== undefined && (typeof entry.notificationToken !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(entry.notificationToken))) throw new Error("Invalid pending reviewer notification token")
-    return entry as unknown as PendingReview
-  })
+  const saved = savedPending.safeParse(value)
+  if (!saved.success) throw new Error("Invalid pending reviewer state")
+  const entries = saved.data.entries
   if (new Set(entries.map((entry) => entry.childID)).size !== entries.length) throw new Error("Duplicate pending reviewer session")
   return entries
 }
 
-/** Correlate host notifications with observed launches. Never poll a child or accept parent-authored review text. */
 export async function installReviewer(ctx: Context, store: GoalStore, reviewer: string) {
   const loaded = decodePending(await ctx.storage.get(pendingKey))
-  // Earlier tracking records lack a per-invocation report binding. Retire them without granting a pass.
-  const pending = new Map(loaded.filter((entry) => entry.parentMessageID && entry.notificationToken).map((entry) => [entry.childID, entry]))
+  const pending = new Map<string, PendingReview>()
+  for (const { previousMessageID, parentMessageID, notificationToken, ...entry } of loaded) {
+    if (parentMessageID && notificationToken) pending.set(entry.childID, {
+      ...entry, parentMessageID, notificationToken, ...(previousMessageID ? { previousMessageID } : {}),
+    })
+  }
   const starts = new Map<string, Checkpoint>()
   const controller = new AbortController()
   let closed = false
@@ -73,7 +77,7 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
     operations = next.catch(() => {})
     return next
   }
-  const save = () => ctx.storage.set(pendingKey, JSON.parse(JSON.stringify({ version: 1, entries: [...pending.values()] })))
+  const save = () => ctx.storage.set(pendingKey, z.json().parse({ version: 1, entries: [...pending.values()] }))
 
   async function updateTracking(checkpoint: Pick<Checkpoint, "parentID" | "goalID" | "revision">, action: "restore" | "retire" | "found-boundary" | ReviewTrackingProblem) {
     const transition = (goal: GoalState | undefined) => {
@@ -89,7 +93,6 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       const problem = action === "found-boundary" ? undefined : action
       return tracking.problem === problem ? goal : { ...goal, awaitingReview: { ...tracking, problem } }
     }
-    // Host tracking metadata never advances the goal revision or changes a receipt.
     const active = await store.get(checkpoint.parentID)
     if (transition(active) === active) return
     await store.update(checkpoint.parentID, (current) => {
@@ -120,7 +123,7 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       try { await ctx.session.get({ sessionID }, { signal: controller.signal }) }
       catch (error) {
         const failure = record(error)
-        if (failure._tag === "SessionNotFoundError" && failure.sessionID === sessionID) missing.add(sessionID)
+        if (failure["_tag"] === "SessionNotFoundError" && failure["sessionID"] === sessionID) missing.add(sessionID)
         else warn()
       }
     }
@@ -138,13 +141,12 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
   }
 
   async function accept(notice: Notice) {
-    const metadata = notice.metadata
-    if (metadata.source !== "subagent" || typeof metadata.childID !== "string") return
-    const checkpoint = pending.get(metadata.childID)
+    const { source, childID, state } = notice.metadata
+    if (source !== "subagent" || typeof childID !== "string") return
+    const checkpoint = pending.get(childID)
     if (!checkpoint || checkpoint.parentID !== notice.parentID || checkpoint.reviewer !== reviewer || notice.created < checkpoint.startedAt) return
-    // OpenCode 2.4 wraps native notices in background-result; 2.3 uses subagent.
     const header = notice.text.match(/^<(subagent|background-result kind="subagent") sessionID="([^"]+)" state="([^"]+)"[ >]/)
-    if (!header || header[2] !== metadata.childID) {
+    if (!header || header[2] !== childID) {
       await updateTracking(checkpoint, "unsupported-completion-envelope")
       return
     }
@@ -153,14 +155,11 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       await updateTracking(checkpoint, "unsupported-completion-envelope")
       return
     }
-    // A completed busy period can still have outstanding background work.
     if (header[3] === "running") return
-    if (!["completed", "error", "cancelled"].includes(String(metadata.state)) || header[3] !== metadata.state) return
+    if ((state !== "completed" && state !== "error" && state !== "cancelled") || header[3] !== state) return
     const described = notice.text.slice(0, notice.text.indexOf("\n")).endsWith(` [goal-lite:${checkpoint.notificationToken}]">`)
-    // Do not diagnose an older queued notice against a newer child's partial output.
-    if (metadata.state === "completed" && !described
+    if (state === "completed" && !described
       && !notice.text.split("\n").includes(`GOAL_LITE_REVIEW_INVOCATION: ${checkpoint.notificationToken}`)) return
-    // The event stream is server-wide. Check identity and completion against live child data.
     let child: Awaited<ReturnType<typeof ctx.session.get>>
     try { child = await ctx.session.get({ sessionID: checkpoint.childID }, { signal: controller.signal }) }
     catch {
@@ -170,7 +169,7 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
     if (child.parentID !== checkpoint.parentID || child.agent !== reviewer || child.location.directory !== ctx.location.directory) return
     if (child.time.idle === undefined || child.time.idle < checkpoint.startedAt || child.time.idle < (child.time.busy ?? 0) || child.time.idle > notice.created) return
     let report: ReviewReport = { verdict: "blocked", findings: [] }
-    if (metadata.state === "completed") {
+    if (state === "completed") {
       if (child.outcome !== "succeeded") return
       let messages: Awaited<ReturnType<typeof ctx.session.context>>
       try { messages = await ctx.session.context({ sessionID: checkpoint.childID }, { signal: controller.signal }) }
@@ -186,11 +185,9 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       if (!assistant || assistant.id === checkpoint.previousMessageID || assistant.agent !== reviewer
         || assistant.time.completed === undefined || assistant.time.completed < checkpoint.startedAt
         || assistant.time.completed < (child.time.busy ?? 0) || assistant.time.completed > notice.created) return
-      const output = text(assistant.content)
-      // Delivery time cannot identify the invocation. An older queued report cannot contain this fresh challenge.
+      const output = reviewText(assistant.content, "\n\n")
       const markers = [...output.matchAll(/^GOAL_LITE_REVIEW_INVOCATION: ([^\n]+)$/gm)]
       if (markers.length !== 1 || markers[0]?.[1] !== checkpoint.notificationToken) {
-        // An older queued notice is not evidence that this invocation produced invalid output.
         if (described) {
           await updateTracking(checkpoint, "invalid-invocation-marker")
         }
@@ -206,13 +203,11 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
         return
       }
       if (!assistant.error && !["length", "tool-calls", "error"].includes(assistant.finish ?? "")) {
-        try { report = parseReviewReport(assistant.content) } catch { /* Missing or malformed reports fail closed. */ }
+        try { report = parseReviewReport(assistant.content) } catch { report = { verdict: "blocked", findings: [] } }
       }
     } else {
-      // Failed executions may have no assistant output. Accept only the host's echoed invocation description.
-      // Later automatic rounds can use the child's original title instead; an unmatched failure stays pending.
       if (!described) return
-      if (child.outcome !== (metadata.state === "error" ? "failed" : "interrupted")) return
+      if (child.outcome !== (state === "error" ? "failed" : "interrupted")) return
     }
     if (closed) return
     await apply(checkpoint, checkpoint.callID, report)
@@ -223,7 +218,6 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
   async function reconcileParent(parentID: string) {
     const reviews = [...pending.values()].filter((entry) => entry.parentID === parentID)
     if (!reviews.length) return
-    // Model context is only a wake-up signal. Read ordered, timestamped host messages as the authority.
     let messages: Awaited<ReturnType<typeof ctx.session.context>>
     try { messages = await ctx.session.context({ sessionID: parentID }, { signal: controller.signal }) }
     catch {
@@ -238,7 +232,7 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       }
       await updateTracking(review, "found-boundary")
       for (const message of messages.slice(boundary + 1)) {
-        if (message.type !== "synthetic" || record(message.metadata).childID !== review.childID) continue
+        if (message.type !== "synthetic" || record(message.metadata)["childID"] !== review.childID) continue
         await accept({ id: message.id, parentID, text: message.text, metadata: record(message.metadata), created: message.time.created })
       }
     }
@@ -260,7 +254,6 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       warn()
     }
     await pruneMissingSessions()
-    // Recover legacy goals without a tracking marker from the surviving native checkpoints.
     const latest = new Map<string, PendingReview>()
     for (const entry of pending.values()) {
       if (entry.reviewer === reviewer && (latest.get(entry.parentID)?.revision ?? -1) < entry.revision) latest.set(entry.parentID, entry)
@@ -270,12 +263,12 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
     }
     registrations.push(await ctx.tool.hook("execute.before", async (event) => {
       const input = record(event.input)
-      if (event.tool !== "subagent" || input.agent !== reviewer) return
+      if (event.tool !== "subagent" || input["agent"] !== reviewer) return
+      const childID = input["sessionID"]
       await serialize(async () => {
         const active = await store.get(event.sessionID)
         if (!active || active.status !== "active") return
-        if (typeof input.sessionID === "string" && pending.has(input.sessionID)) throw new Error("This reviewer session has a pending Goal Lite review; wait for its completion report before starting a follow-up")
-        // Close a previous pass before the tool runs, including parallel finish attempts.
+        if (typeof childID === "string" && pending.has(childID)) throw new Error("This reviewer session has a pending Goal Lite review; wait for its completion report before starting a follow-up")
         const goal = await store.update(event.sessionID, (current) => {
           if (!current) throw new Error("Goal disappeared while starting review")
           return beginReview(current, reviewer, Date.now())
@@ -284,15 +277,13 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
         const checkpoint = { parentID: event.sessionID, goalID: goal.id, revision: goal.revision }
         try {
           let previousMessageID: string | undefined
-          if (typeof input.sessionID === "string" && input.sessionID) {
-            const messages = await ctx.session.context({ sessionID: input.sessionID }, { signal: controller.signal })
+          if (typeof childID === "string" && childID) {
+            const messages = await ctx.session.context({ sessionID: childID }, { signal: controller.signal })
             previousMessageID = [...messages].reverse().find((message) => message.type === "assistant")?.id
           }
           const notificationToken = crypto.randomUUID()
-          const description = (typeof input.description === "string" ? input.description : "Goal Lite review").replace(/[\r\n]+/g, " ")
-          const prompt = typeof input.prompt === "string" ? input.prompt : ""
-          // Direct Job reports echo description, but later automatic rounds can fall back to the child's old title.
-          // Bind successful output with a fresh challenge as well, without changing the review JSON contract.
+          const description = (typeof input["description"] === "string" ? input["description"] : "Goal Lite review").replace(/[\r\n]+/g, " ")
+          const prompt = typeof input["prompt"] === "string" ? input["prompt"] : ""
           event.input = {
             ...input, description: `${description} [goal-lite:${notificationToken}]`,
             prompt: `${prompt}\n\nGoal Lite invocation binding: include exactly this line once before your final GOAL_LITE_REVIEW_JSON line:\nGOAL_LITE_REVIEW_INVOCATION: ${notificationToken}\nDo not repeat an invocation marker from earlier messages.`,
@@ -308,15 +299,15 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
       })
     }))
     registrations.push(await ctx.tool.hook("execute.after", async (event) => {
-      if (event.tool !== "subagent" || record(event.input).agent !== reviewer) return
+      if (event.tool !== "subagent" || record(event.input)["agent"] !== reviewer) return
       await serialize(async () => {
         const key = `${event.sessionID}:${event.id}`
         const start = starts.get(key)
         starts.delete(key)
         if (!start) return
-        const metadata = event.status === "completed" ? record(event.result.metadata) : {}
-        if (metadata.status === "running") {
-          if (typeof metadata.sessionID !== "string" || !metadata.sessionID) {
+        const { status, sessionID: childID } = record(event.status === "completed" ? event.result.metadata : undefined)
+        if (status === "running") {
+          if (typeof childID !== "string" || !childID) {
             await apply(start, event.id, { verdict: "blocked", findings: [] })
             return
           }
@@ -326,20 +317,19 @@ export async function installReviewer(ctx: Context, store: GoalStore, reviewer: 
             await apply(start, event.id, { verdict: "blocked", findings: [] })
             return
           }
-          if (!pending.has(metadata.sessionID) && pending.size >= limit) await pruneMissingSessions()
-          if (!pending.has(metadata.sessionID) && pending.size >= limit) {
+          if (!pending.has(childID) && pending.size >= limit) await pruneMissingSessions()
+          if (!pending.has(childID) && pending.size >= limit) {
             await updateTracking(start, "retire")
             throw new Error("Too many pending reviewer sessions")
           }
-          pending.set(metadata.sessionID, { ...start, parentMessageID: start.parentMessageID, notificationToken: start.notificationToken, childID: metadata.sessionID, callID: event.id, reviewer })
+          pending.set(childID, { ...start, parentMessageID: start.parentMessageID, notificationToken: start.notificationToken, childID, callID: event.id, reviewer })
           await save()
           await reconcileParent(event.sessionID)
           return
         }
-        // Older V2 hosts return the completed review in the tool result.
         let report: ReviewReport = { verdict: "blocked", findings: [] }
         if (event.status === "completed") {
-          try { report = parseReviewReport(event.result.content) } catch { /* Invalid output fails closed. */ }
+          try { report = parseReviewReport(event.result.content) } catch { report = { verdict: "blocked", findings: [] } }
         }
         await apply(start, event.id, report)
       })

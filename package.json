@@ -3,31 +3,44 @@
   "version": "0.1.2",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
   "exports": {
-    ".": "./dist/plugin.js"
+    ".": "./dist/plugin.js",
+    "./server": "./loader.js",
+    "./rpc": "./dist/rpc.js",
+    "./gui-experimental": "./src/gui/plugin.toml"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node build.mjs",
-    "check": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p src/gui/tsconfig.json",
+    "lint": "eslint . --max-warnings 0",
+    "check": "npm run typecheck && npm run lint",
     "test": "npm run build && node --test --experimental-strip-types test/*.test.mjs",
     "test:runtime": "node --test test/runtime.test.mjs",
+    "test:desktop": "node --test test/desktop.mjs",
     "format:check": "prettier --check README.md CHANGELOG.md package.json .github/workflows/ci.yml",
     "prepare": "husky"
   },
   "dependencies": {
-    "@opencode/plugin": "2.3.0"
+    "@opencode/plugin": "2.6.6",
+    "zod": "4.6.7"
   },
   "overrides": {
-    "cross-spawn": "7.1.0",
-    "glob": "14.0.7",
-    "minimatch": "11.0.10",
-    "tar": "8.0.5"
+    "glob": "14.0.9",
+    "minimatch": "11.0.21",
+    "tar": "8.1.12"
   },
   "devDependencies": {
-    "@types/node": "24.0.3",
+    "@eslint/js": "10.0.1",
+    "@types/node": "^24.0.3",
+    "eslint": "10.15.0",
+    "globals": "17.14.0",
     "husky": "^9.1.7",
     "lint-staged": "^17.6.0",
     "prettier": "^3.9.10",
-    "typescript": "5.8.3"
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.73.0"
   }
 }

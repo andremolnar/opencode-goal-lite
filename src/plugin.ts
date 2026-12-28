@@ -3,17 +3,11 @@ import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import type { GoalState } from "./core.js"
 import { assess, changeGoal, completeGoal, createGoal, reopenGoal } from "./core.js"
-import { decodeChange, decodeReopen, decodeStart } from "./codec.js"
+import { decodeStart, finishInput, reopenInput, stampChange, startInput, updateInput } from "./codec.js"
 import { GoalStore } from "./store.js"
 import { installReviewer } from "./reviewer.js"
+import { registerInspection } from "./rpc.js"
 
-const object = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false }) as const
-const text = { type: "string" } as const
-const idText = { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$" } as const
-const item = object({ id: idText, text }, ["id", "text"])
-const task = object({ id: idText, text, required: { type: "boolean" } }, ["id", "text"])
-
-/** No stored user prose in a system instruction. This is only a pointer to lower-trust tool data. */
 export function contextReminder(goal: GoalState, reviewer?: string): string {
   const snapshot = <T extends { id: string }>(items: T[], value: (item: T) => unknown) => ({
     count: items.length, first: items.slice(0, 8).map(value),
@@ -32,19 +26,21 @@ export function contextReminder(goal: GoalState, reviewer?: string): string {
 export function createGoalLitePlugin(options: { requiredReviewer?: string; buildID?: string } = {}) { return Plugin.define({
   id: "goal-lite",
   async setup(ctx) {
-    // Defer to a project's loader and preserve its existing plugin storage ID.
     const localPlugins = join(ctx.location.project.canonical, ".opencode", "plugins")
     if (["goal-lite.js", "goal-lite.ts"].some((file) => existsSync(join(localPlugins, file)))) return
 
     const reviewer = options.requiredReviewer
-    const store = new GoalStore(ctx.storage)
+    let panel: Awaited<ReturnType<typeof registerInspection>> | undefined
+    const store = new GoalStore(ctx.storage, async sessionID => {
+      await panel?.events.emit("changed", { sessionID })
+    })
     let reviews: Awaited<ReturnType<typeof installReviewer>> | undefined
     const tools = await ctx.tool.transform((editor) => {
       editor.namespace({ name: "goal", description: "Persist a session goal, evolving task plan, and evidence; no shell commands or autonomous verification." })
 
       editor.add({
         name: "start", description: "Create one goal for this session. Specify objective, measurable criteria, constraints, and an initial ordered task list; ask the user when intent is ambiguous.",
-        input: object({ objective: text, criteria: { type: "array", items: item }, constraints: { type: "array", items: item }, tasks: { type: "array", items: task } }, ["objective", "criteria", "constraints", "tasks"]),
+        input: startInput,
         options: { namespace: "goal", codemode: true },
         async execute(input, context) {
           const parsed = decodeStart(input)
@@ -60,7 +56,7 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string; build
 
       editor.add({
         name: "status", description: "Read the goal, completion state and loaded build. Recover host-delivered review receipts when available; never runs tests. When ready, finish without more bookkeeping. Otherwise follow the review recovery action.",
-        input: object({}, []), options: { namespace: "goal", codemode: true },
+        input: { type: "object", properties: {}, additionalProperties: false }, options: { namespace: "goal", codemode: true },
         async execute(_input, context) {
           await reviews?.reconcile(context.sessionID)
           const goal = await store.get(context.sessionID)
@@ -72,15 +68,15 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string; build
       })
 
       editor.add({
-        name: "update", description: "Apply one revision-checked change. Changes: objective.set; criterion.add/edit/remove/record/clear; constraint.add/edit/remove/review; task.add/edit/status/order/remove; policy.set (relative ADR/review paths); goal.pause/resume. Finish bookkeeping before final review. Set allowReviewInvalidation to true only to correct prepared bookkeeping and require a fresh review.",
-        input: object({ expectedRevision: { type: "integer", minimum: 0 }, change: { type: "object", additionalProperties: true }, allowReviewInvalidation: { type: "boolean" } }, ["expectedRevision", "change"]),
+        name: "update", description: "Apply one revision-checked change. Changes: objective.set; criterion.add/edit/remove/record/clear; constraint.add/edit/remove/review; task.add/edit/status/order/remove; policy.set (relative ADR/review paths); goal.pause/resume. criterion.record replaces one evidence record: {kind: file|command|manual|review, reference, summary}. Use one project-relative path for a file link. Finish bookkeeping before final review. Set allowReviewInvalidation only for corrections requiring a fresh review.",
+        input: updateInput,
         options: { namespace: "goal", codemode: true },
         async execute(input, context) {
-          const args = input as { expectedRevision: number; change: unknown; allowReviewInvalidation?: boolean }
+          const args = updateInput.parse(input)
           const goal = await store.update(context.sessionID, (current) => {
             if (!current) throw new Error("No goal for this session")
             const now = Date.now()
-            const change = decodeChange(args.change, now)
+            const change = stampChange(args.change, now)
             const next = changeGoal(current, args.expectedRevision, change, now)
             if (reviewer && args.allowReviewInvalidation !== true && ["criterion.record", "constraint.review", "task.status"].includes(change.type)) {
               const { completionState } = assess(current, reviewer)
@@ -96,14 +92,13 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string; build
 
       editor.add({
         name: "reopen", description: "Explicitly reopen this session's completed goal with a reason and expected revision. Retains prior completion, clears evidence and constraint reviews, and requires a fresh configured reviewer pass. Does not start new work automatically.",
-        input: object({ expectedRevision: { type: "integer", minimum: 0 }, reason: { type: "string", minLength: 1, maxLength: 1000 } }, ["expectedRevision", "reason"]),
+        input: reopenInput,
         options: { namespace: "goal", codemode: true },
         async execute(input, context) {
-          const args = input as { expectedRevision: number; reason: string }
-          const reason = decodeReopen(input)
+          const { expectedRevision, reason } = reopenInput.parse(input)
           const goal = await store.update(context.sessionID, (current) => {
             if (!current) throw new Error("No goal for this session")
-            return reopenGoal(current, args.expectedRevision, reason, Date.now())
+            return reopenGoal(current, expectedRevision, reason, Date.now())
           })
           return { content: JSON.stringify({ goal, assessment: assess(goal, reviewer) }) }
         },
@@ -111,10 +106,10 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string; build
 
       editor.add({
         name: "finish", description: "Check recorded work and any required host-observed reviewer pass. For a configured reviewer, report PR handoff as open, pending, or not-applicable; pending PR is surfaced but does not block completion. Never executes checks.",
-        input: object({ expectedRevision: { type: "integer", minimum: 0 }, summary: text, prHandoff: { type: "string", enum: ["open", "pending", "not-applicable"] } }, ["expectedRevision", "summary"]),
+        input: finishInput,
         options: { namespace: "goal", codemode: true },
         async execute(input, context) {
-          const args = input as { expectedRevision: number; summary: string; prHandoff?: "open" | "pending" | "not-applicable" }
+          const args = finishInput.parse(input)
           if (reviewer && !["open", "pending", "not-applicable"].includes(args.prHandoff ?? "")) throw new Error("Declare PR handoff as open, pending, or not-applicable")
           const summary = args.prHandoff === "pending" ? `${args.summary.trim()} PR handoff pending: open a PR as the next step.` : args.summary
           const goal = await store.update(context.sessionID, (current) => {
@@ -127,6 +122,7 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string; build
     })
 
     try {
+      panel = await registerInspection(ctx, store, reviewer)
       if (reviewer) reviews = await installReviewer(ctx, store, reviewer)
       const reminder = await ctx.session.hook("context", async (event) => {
         await reviews?.reconcile(event.sessionID)
@@ -135,9 +131,10 @@ export function createGoalLitePlugin(options: { requiredReviewer?: string; build
         const note = contextReminder(goal, reviewer)
         if (!event.system.some((part) => part.type === "text" && part.text === note)) event.system.push({ type: "text", text: note })
       })
-      return async () => { await reminder.dispose(); await reviews?.dispose(); await tools.dispose() }
+      return async () => { await reminder.dispose(); await reviews?.dispose(); await panel?.dispose(); await tools.dispose() }
     } catch (error) {
       await reviews?.dispose()
+      await panel?.dispose()
       await tools.dispose()
       throw error
     }

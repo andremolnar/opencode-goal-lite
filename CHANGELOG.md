@@ -4,9 +4,15 @@ Goal Lite follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Th
 
 ## [Unreleased]
 
+### Added
+
+- Open **Goal** beside an OpenCode Desktop conversation to follow the current session’s objective, evidence count and remaining work as the agent saves changes. Inspecting the panel leaves pending reviews and saved state untouched. [#5](https://github.com/andremolnar/opencode-goal-lite/issues/5)
+- Follow recorded file and test paths with the keyboard, see which criteria cite the same file, and check what remains unverified. Inspect task reasons, constraint notes, policy links, review findings and recovery steps. History keeps prior completions and reopening reasons separate from current evidence.
+
 ### Changed
 
-- Install the global plugin through `loader.js` and verify the active build and host version through status. Existing installations linked to `dist/plugin.js` must replace only their verified checkout symlink. The neutral plugin ID, optional reviewer gate, local-project precedence and stored goals remain unchanged.
+- Build against `@opencode/plugin` 2.6.6 and Desktop GUI contract 1.22. For Desktop, [register the checkout directory](README.md#upgrade-or-reload) in `plugins` and remove the verified server-only symlink. Server-only installations can link `loader.js`. The plugin ID, stored goals and project precedence stay the same.
+- Expose typed goal changes to Code Mode, including citation fields. `npm run check` now applies strict TypeScript and type-aware ESLint to the server and Desktop panel.
 
 ### Fixed
 
@@ -16,7 +22,7 @@ Goal Lite follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Th
 
 ### Security
 
-- Override vulnerable OpenCode SDK dependencies with `cross-spawn` 7.1.0, `glob` 14.0.7, `minimatch` 11.0.10, and `tar` 8.0.5. This addresses the Windows command-injection, pattern-matching, and archive-handling advisories behind the 20 findings recorded for 0.1.2. The SDK remains pinned to 2.3.0. These are version overrides, not an SDK compatibility patch: tar 8 is incompatible with the SDK's internal `pacote` installer, which Goal Lite does not call. Users of that installer must manage its compatibility separately.
+- Update the `glob`, `minimatch` and `tar` security overrides to 14.0.9, 11.0.21 and 8.1.12. The SDK now resolves `cross-spawn` 7.1.2 without an override. The [tar 8 compatibility limit](README.md#dependency-overrides) still applies to users of the SDK's internal `pacote` installer.
 
 ## [0.1.2] - 2026-12-02
 
